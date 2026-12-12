@@ -24,7 +24,7 @@ TIMEOUT = (8, 22)
 
 
 def _clean(value: str) -> str:
-    return re.sub(r"\\s+", " ", str(value or "")).strip()
+    return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
 def _valid_source_url(url: str) -> bool:
@@ -64,16 +64,16 @@ def extract_matchup(text: str) -> tuple[str, str]:
     """Conservative team-name extraction from common title/match-page patterns."""
     candidates = [text[:500]]
     patterns = [
-        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\\s+vs\\.?\\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
-        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\\s+v\\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
+        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+vs\.?\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
+        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+v\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
     ]
     for candidate in candidates:
         for pattern in patterns:
             m = re.search(pattern, candidate, re.I)
             if m:
                 a, b = (_clean(m.group(1)), _clean(m.group(2)))
-                a = re.sub(r"^(?:match|live|score|cricket)\\s+", "", a, flags=re.I)
-                b = re.split(r"\\s+(?:live|match|score|cricket|preview|prediction)\\b", b, flags=re.I)[0].strip(" -|:")
+                a = re.sub(r"^(?:match|live|score|cricket)\s+", "", a, flags=re.I)
+                b = re.split(r"\s+(?:live|match|score|cricket|preview|prediction)\b", b, flags=re.I)[0].strip(" -|:")
                 if a and b and a.lower() != b.lower():
                     return a[:36], b[:36]
     return "TEAM A", "TEAM B"
