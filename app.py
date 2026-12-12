@@ -2696,6 +2696,21 @@ def generate_thumbnail_match_talk(bg_img, p1_img, p2_img, channel_text, match_st
     return Image.alpha_composite(canvas, overlay)
 
 # =========================================================
+# =========================================================
+# ADDITIVE MODULE — MATCH PREVIEW GRAPHICS STUDIO
+# =========================================================
+from match_preview_graphics import show_match_preview_module
+
+st.sidebar.title("PREET SPORTS")
+_active_studio = st.sidebar.radio(
+    "Choose studio",
+    ["4K Thumbnail Studio", "Match Preview Graphics"],
+    key="preet_sports_active_studio",
+)
+if _active_studio == "Match Preview Graphics":
+    show_match_preview_module()
+    st.stop()
+
 # STREAMLIT UI
 # =========================================================
 st.title("🏏 PREET SPORTS — 4K Cricket Thumbnail Studio")
