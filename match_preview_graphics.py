@@ -1,0 +1,289 @@
+# PREET SPORTS — Match Preview Graphics
+# Additive module for the existing Streamlit thumbnail studio.
+# Sources: CREX + Cricbuzz pages. Parsed values remain editable and are marked as
+# extracted only when found in page text; the module never fills missing stats with guesses.
+
+from __future__ import annotations
+
+import io
+import json
+import re
+from datetime import datetime
+from urllib.parse import urlparse
+
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
+from PIL import Image, ImageDraw, ImageFont
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+TIMEOUT = (8, 22)
+
+
+def _clean(value: str) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _valid_source_url(url: str) -> bool:
+    try:
+        p = urlparse(url.strip())
+        host = (p.hostname or "").lower()
+        return p.scheme in ("http", "https") and (host == "crex.com" or host.endswith(".crex.com") or host == "cricbuzz.com" or host.endswith(".cricbuzz.com"))
+    except Exception:
+        return False
+
+
+def fetch_match_source(url: str) -> dict:
+    """Fetch a public CREX/Cricbuzz page and return text plus source diagnostics."""
+    url = url.strip()
+    if not _valid_source_url(url):
+        return {"ok": False, "url": url, "error": "Only public CREX or Cricbuzz URLs are accepted."}
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+        response.raise_for_status()
+        soup = BeautifulSoup(response.text, "html.parser")
+        for node in soup(["script", "style", "noscript", "svg"]):
+            node.decompose()
+        title = _clean(soup.title.get_text(" ", strip=True)) if soup.title else ""
+        text = _clean(soup.get_text(" ", strip=True))
+        if len(text) < 100:
+            return {"ok": False, "url": url, "status": response.status_code,
+                    "title": title, "error": "The page returned too little readable text. It may be JavaScript-rendered or access-blocked."}
+        return {"ok": True, "url": response.url, "status": response.status_code,
+                "title": title, "text": text[:50000], "host": urlparse(response.url).netloc}
+    except requests.HTTPError as exc:
+        return {"ok": False, "url": url, "error": f"Source returned HTTP {exc.response.status_code}."}
+    except requests.RequestException as exc:
+        return {"ok": False, "url": url, "error": f"Could not fetch source: {exc}"}
+
+
+def extract_matchup(text: str) -> tuple[str, str]:
+    """Conservative team-name extraction from common title/match-page patterns."""
+    candidates = [text[:500]]
+    patterns = [
+        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+vs\.?\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
+        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+v\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
+    ]
+    for candidate in candidates:
+        for pattern in patterns:
+            m = re.search(pattern, candidate, re.I)
+            if m:
+                a, b = (_clean(m.group(1)), _clean(m.group(2)))
+                a = re.sub(r"^(?:match|live|score|cricket)\s+", "", a, flags=re.I)
+                b = re.split(r"\s+(?:live|match|score|cricket|preview|prediction)\b", b, flags=re.I)[0].strip(" -|:")
+                if a and b and a.lower() != b.lower():
+                    return a[:36], b[:36]
+    return "TEAM A", "TEAM B"
+
+
+def parse_source_bundle(crex: dict, cricbuzz: dict) -> dict:
+    texts = [x.get("text", "") for x in (crex, cricbuzz) if x.get("ok")]
+    combined = " ".join(texts)
+    title_text = " ".join(x.get("title", "") for x in (crex, cricbuzz))
+    team_a, team_b = extract_matchup(title_text + " " + combined[:500]) if combined else ("TEAM A", "TEAM B")
+    # Only parse high-confidence numeric fragments; user can correct all fields below.
+    return {
+        "team_a": team_a, "team_b": team_b,
+        "raw_excerpt": combined[:6000],
+        "sources_ok": sum(bool(x.get("ok")) for x in (crex, cricbuzz)),
+        "source_errors": [x.get("error") for x in (crex, cricbuzz) if not x.get("ok")],
+    }
+
+
+def _font(size: int, bold: bool = False):
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    ]
+    for path in paths:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def _fit_text(draw, text, max_width, start_size, bold=False, min_size=18):
+    size = start_size
+    while size > min_size:
+        font = _font(size, bold)
+        if draw.textbbox((0, 0), text, font=font)[2] <= max_width:
+            return font
+        size -= 2
+    return _font(min_size, bold)
+
+
+def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) -> Image.Image:
+    """Render one branded 16:9 frame. Colours/layout intentionally differ by panel."""
+    palettes = {
+        "intro": ((9, 16, 37), (20, 92, 150), (255, 190, 64)),
+        "team_a": ((45, 10, 20), (170, 34, 42), (255, 218, 150)),
+        "team_b": ((8, 28, 55), (22, 92, 145), (160, 225, 255)),
+        "h2h": ((14, 24, 55), (35, 75, 145), (255, 218, 120)),
+        "venue": ((10, 42, 45), (25, 125, 105), (235, 230, 170)),
+        "dream11": ((8, 40, 28), (20, 120, 72), (255, 213, 80)),
+    }
+    bg, accent, gold = palettes[kind]
+    image = Image.new("RGB", (width, height), bg)
+    draw = ImageDraw.Draw(image)
+    # Broad diagonal ambient panels + restrained broadcast frame.
+    draw.polygon([(0, 0), (width * .56, 0), (width * .38, height), (0, height)], fill=accent)
+    draw.rectangle((26, 26, width - 26, height - 26), outline=gold, width=5)
+    draw.text((70, 45), "PREET SPORTS  •  MATCH PREVIEW", font=_font(28, True), fill=(255, 255, 255))
+    title_map = {
+        "intro": "MATCH PREVIEW", "team_a": f"{data['team_a']}  PROBABLE PLAYING XI",
+        "team_b": f"{data['team_b']}  PROBABLE PLAYING XI", "h2h": "HEAD TO HEAD  •  RECENT FORM",
+        "venue": "PITCH REPORT  •  VENUE STATS", "dream11": "DREAM11 FANTASY PREDICTION",
+    }
+    title = title_map[kind].upper()
+    title_font = _fit_text(draw, title, width - 150, 66, True, 32)
+    box = draw.textbbox((0, 0), title, font=title_font)
+    draw.text(((width - (box[2]-box[0]))/2, 142), title, font=title_font, fill=gold, stroke_width=2, stroke_fill=(10, 10, 15))
+    team_a, team_b = data["team_a"], data["team_b"]
+    if kind == "intro":
+        y = 400
+        for name, x in ((team_a, 180), (team_b, width - 180)):
+            f = _fit_text(draw, name.upper(), 600, 76, True)
+            b = draw.textbbox((0, 0), name.upper(), font=f)
+            draw.text((x - (b[2]-b[0])/2, y), name.upper(), font=f, fill="white")
+        draw.text((width/2 - 58, 390), "VS", font=_font(90, True), fill=gold)
+        draw.text((width/2 - 250, 590), _clean(data.get("competition", "TOURNAMENT / SERIES")), font=_font(35, True), fill="white")
+        draw.text((width/2 - 330, 665), _clean(data.get("date_venue", "DATE  •  VENUE")), font=_font(32), fill=gold)
+        draw.text((width/2 - 235, 850), "MATCH ANALYSIS  |  PRE-MATCH", font=_font(29, True), fill="white")
+    elif kind in ("team_a", "team_b", "dream11"):
+        players = data.get("players_a" if kind == "team_a" else "players_b" if kind == "team_b" else "dream11_players", [])
+        if isinstance(players, str): players = [x.strip() for x in players.splitlines() if x.strip()]
+        if not players: players = ["Player details not available — edit roster"]
+        columns = 4 if kind != "dream11" else 3
+        cell_w = (width - 180) // columns
+        for i, player in enumerate(players[:15 if kind == "dream11" else 18]):
+            row, col = divmod(i, columns)
+            x = 90 + col * cell_w
+            y = 280 + row * 175
+            draw.rounded_rectangle((x, y, x + cell_w - 24, y + 135), radius=18, fill=(12, 19, 30), outline=gold, width=3)
+            player = _clean(player)[:34]
+            f = _fit_text(draw, player, cell_w - 55, 32, True, 18)
+            bb = draw.textbbox((0, 0), player, font=f)
+            draw.text((x + (cell_w - 24 - (bb[2]-bb[0]))/2, y + 48), player, font=f, fill="white")
+        draw.text((90, 980), "PLAYER NAMES / ROLES ARE EDITABLE BEFORE EXPORT", font=_font(22, True), fill=gold)
+    elif kind == "h2h":
+        draw.text((width/2 - 310, 320), _clean(data.get("h2h_label", "LAST 10 MEETINGS")), font=_font(38, True), fill="white")
+        score = _clean(data.get("h2h_score", "—  :  —"))
+        sf = _font(150, True); sb = draw.textbbox((0,0), score, font=sf)
+        draw.text(((width-(sb[2]-sb[0]))/2, 405), score, font=sf, fill=gold)
+        draw.text((160, 700), f"{team_a}:  {_clean(data.get('form_a','Not supplied'))}", font=_font(38, True), fill="white")
+        draw.text((width/2 + 40, 700), f"{team_b}:  {_clean(data.get('form_b','Not supplied'))}", font=_font(38, True), fill="white")
+        draw.text((160, 825), _clean(data.get("h2h_note", "Head-to-head data not verified")), font=_font(28), fill=gold)
+    elif kind == "venue":
+        entries = [
+            ("GROUND", data.get("ground", "Not supplied")), ("AVG 1ST INNINGS", data.get("avg_score", "Not supplied")),
+            ("PACE WICKETS", data.get("pace_wkts", "Not supplied")), ("SPIN WICKETS", data.get("spin_wkts", "Not supplied")),
+            ("TOSS / CHASE", data.get("toss_note", "Not supplied")), ("PITCH", data.get("pitch_note", "Not supplied")),
+        ]
+        for i, (label, value) in enumerate(entries):
+            col, row = i % 2, i // 2
+            x, y = 100 + col * 860, 290 + row * 205
+            draw.rounded_rectangle((x, y, x+760, y+155), radius=18, fill=(9, 29, 34), outline=gold, width=3)
+            draw.text((x+28, y+20), label, font=_font(27, True), fill=gold)
+            value = _clean(value)[:65]
+            draw.text((x+28, y+76), value, font=_fit_text(draw, value, 700, 34, True, 20), fill="white")
+    # Footer source stamp is honest and makes missing verification visible.
+    source_flag = _clean(data.get("source_flag", "SOURCE CHECK REQUIRED"))
+    draw.rectangle((26, height-83, width-26, height-26), fill=(5, 9, 18))
+    draw.text((55, height-69), source_flag[:110], font=_font(22, True), fill=gold)
+    return image
+
+
+def show_match_preview_module():
+    st.header("🎬 Match Preview Graphics Studio")
+    st.caption("New module · CREX + Cricbuzz input · six editable 16:9 broadcast-style graphics · PNG export")
+    with st.expander("1. Match data sources", expanded=True):
+        c1, c2 = st.columns(2)
+        crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
+        cb_url = c2.text_input("Cricbuzz match / venue URL", placeholder="https://www.cricbuzz.com/live-cricket-scorecard/...")
+        if st.button("Fetch match sources", type="primary", use_container_width=True):
+            with st.spinner("Fetching match pages..."):
+                crex = fetch_match_source(crex_url) if crex_url.strip() else {"ok": False, "error": "CREX URL not entered"}
+                cb = fetch_match_source(cb_url) if cb_url.strip() else {"ok": False, "error": "Cricbuzz URL not entered"}
+                bundle = parse_source_bundle(crex, cb)
+                st.session_state["mp_crex"] = crex
+                st.session_state["mp_cb"] = cb
+                st.session_state["mp_bundle"] = bundle
+                st.session_state["mp_team_a"] = bundle["team_a"]
+                st.session_state["mp_team_b"] = bundle["team_b"]
+        for key, label in (("mp_crex", "CREX"), ("mp_cb", "Cricbuzz")):
+            result = st.session_state.get(key)
+            if result:
+                (st.success if result.get("ok") else st.warning)(f"{label}: " + (result.get("title") or "Page fetched") if result.get("ok") else f"{label}: {result.get('error')}")
+    bundle = st.session_state.get("mp_bundle", {})
+    st.divider()
+    st.subheader("2. Match information")
+    a, b = st.columns(2)
+    team_a = a.text_input("Team A", value=st.session_state.get("mp_team_a", "TEAM A"), key="mp_team_a_edit")
+    team_b = b.text_input("Team B", value=st.session_state.get("mp_team_b", "TEAM B"), key="mp_team_b_edit")
+    c, d = st.columns(2)
+    competition = c.text_input("Tournament / series", value="BBL 2026-27")
+    date_venue = d.text_input("Match date • time • venue", value="")
+    with st.expander("3. Probable playing XIs — editable", expanded=True):
+        p1, p2 = st.columns(2)
+        players_a = p1.text_area(f"{team_a} players (one per line)", height=250, placeholder="Player 1\nPlayer 2\n...")
+        players_b = p2.text_area(f"{team_b} players (one per line)", height=250, placeholder="Player 1\nPlayer 2\n...")
+        st.caption("Enter the probable XI from the source. This module will not treat an incomplete page's text as a confirmed XI.")
+    with st.expander("4. Head-to-head & recent form", expanded=True):
+        x1, x2, x3 = st.columns(3)
+        h2h_score = x1.text_input("H2H score", placeholder="3 - 7")
+        form_a = x2.text_input(f"{team_a} recent form", placeholder="L, L, L, W, W")
+        form_b = x3.text_input(f"{team_b} recent form", placeholder="W, L, W, L, W")
+        h2h_label = st.text_input("H2H sample label", value="LAST 10 MATCHES")
+        h2h_note = st.text_input("Additional H2H note", value="")
+    with st.expander("5. Pitch report & venue stats", expanded=True):
+        v1, v2, v3 = st.columns(3)
+        ground = v1.text_input("Ground", value="")
+        avg_score = v2.text_input("Average 1st innings", value="")
+        toss_note = v3.text_input("Toss / chase trend", value="")
+        v4, v5, v6 = st.columns(3)
+        pace_wkts = v4.text_input("Pace wickets", value="")
+        spin_wkts = v5.text_input("Spin wickets", value="")
+        pitch_note = v6.text_input("Pitch report", value="")
+    with st.expander("6. Dream11 prediction", expanded=True):
+        dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
+        prediction_note = st.text_input("Selection / captaincy note", value="")
+    bundle_text = bundle.get("raw_excerpt", "")
+    with st.expander("Fetched source text (for checking extraction)"):
+        if bundle_text:
+            st.text(bundle_text[:6000])
+        else:
+            st.info("Fetch one or both sources to view any readable page text.")
+    data = {
+        "team_a": team_a, "team_b": team_b, "competition": competition, "date_venue": date_venue,
+        "players_a": players_a, "players_b": players_b, "h2h_score": h2h_score,
+        "form_a": form_a, "form_b": form_b, "h2h_label": h2h_label, "h2h_note": h2h_note,
+        "ground": ground, "avg_score": avg_score, "toss_note": toss_note,
+        "pace_wkts": pace_wkts, "spin_wkts": spin_wkts, "pitch_note": pitch_note,
+        "dream11_players": dream11_players, "prediction_note": prediction_note,
+        "source_flag": f"CREX/CRICBUZZ SOURCES FETCHED: {bundle.get('sources_ok',0)}/2  |  EDIT / VERIFY STATS BEFORE PUBLISHING",
+    }
+    st.divider()
+    st.subheader("7. Generate the six-slide graphics")
+    kinds = ["intro", "team_a", "team_b", "h2h", "venue", "dream11"]
+    names = ["01 Match intro", "02 Team A probable XI", "03 Team B probable XI", "04 Head-to-head", "05 Pitch & venue", "06 Dream11 prediction"]
+    if st.button("✨ Render all 6 graphics", type="primary", use_container_width=True):
+        with st.spinner("Rendering 1920 × 1080 PNG graphics..."):
+            rendered = [(name, render_card(kind, data)) for kind, name in zip(kinds, names)]
+            st.session_state["mp_rendered"] = rendered
+    for name, image in st.session_state.get("mp_rendered", []):
+        with st.expander(name, expanded=True):
+            st.image(image, use_container_width=True)
+            buf = io.BytesIO(); image.save(buf, format="PNG", optimize=True)
+            st.download_button(f"Download {name} PNG", data=buf.getvalue(), file_name=re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", mime="image/png", use_container_width=True, key="dl_" + name)
+    if st.session_state.get("mp_rendered"):
+        import zipfile
+        zip_buffer = io.BytesIO()
+        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, image in st.session_state["mp_rendered"]:
+                png = io.BytesIO(); image.save(png, format="PNG", optimize=True)
+                archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", png.getvalue())
+        st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_buffer.getvalue(), file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", type="primary", use_container_width=True)
