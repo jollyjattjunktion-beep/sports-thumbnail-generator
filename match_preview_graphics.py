@@ -285,22 +285,30 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
 
 def show_match_preview_module():
     st.header("🎬 Match Preview Graphics Studio")
-    st.caption("New module · CREX + Cricbuzz input · six editable 16:9 broadcast-style graphics · PNG export")
+    st.caption("New module · CREX match HTML + official ICC scorecard URL · six editable 16:9 broadcast-style graphics · PNG export")
     with st.expander("1. Match data sources", expanded=True):
         c1, c2 = st.columns(2)
         crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
-        cb_url = c2.text_input("Cricbuzz match / venue URL", placeholder="https://www.cricbuzz.com/live-cricket-scorecard/...")
+        icc_url = c2.text_input("ICC match scorecard URL", placeholder="https://www.icc-cricket.com/matches/...#scorecard")
         if st.button("Fetch match sources", type="primary", use_container_width=True):
             with st.spinner("Fetching match pages..."):
                 crex = fetch_match_source(crex_url) if crex_url.strip() else {"ok": False, "error": "CREX URL not entered"}
-                cb = fetch_match_source(cb_url) if cb_url.strip() else {"ok": False, "error": "Cricbuzz URL not entered"}
-                bundle = parse_source_bundle(crex, cb)
+                icc = fetch_match_source(icc_url, source_type="icc") if icc_url.strip() else {"ok": False, "error": "ICC scorecard URL not entered"}
+                bundle = parse_source_bundle(crex, icc)
                 st.session_state["mp_crex"] = crex
-                st.session_state["mp_cb"] = cb
+                st.session_state["mp_icc"] = icc
                 st.session_state["mp_bundle"] = bundle
                 st.session_state["mp_team_a"] = bundle["team_a"]
-                st.session_state["mp_team_b"] = bundle["team_b"]
-        for key, label in (("mp_crex", "CREX"), ("mp_cb", "Cricbuzz")):
+                st.session_state["mp_team_b"] = bundle.get("team_b", "TEAM B")
+                for field, target in (("h2h_score","mp_h2h_score"),("h2h_label","mp_h2h_label"),
+                                      ("h2h_note","mp_h2h_note"),("form_a","mp_form_a"),
+                                      ("form_b","mp_form_b"),("ground","mp_ground"),
+                                      ("avg_score","mp_avg_score"),("pace_wkts","mp_pace_wkts"),
+                                      ("spin_wkts","mp_spin_wkts"),("competition","mp_competition"),
+                                      ("date_venue","mp_date_venue")):
+                    if bundle.get(field) not in (None, ""):
+                        st.session_state[target] = str(bundle[field])
+        for key, label in (("mp_crex", "CREX"), ("mp_icc", "ICC")):
             result = st.session_state.get(key)
             if result:
                 (st.success if result.get("ok") else st.warning)(f"{label}: " + (result.get("title") or "Page fetched") if result.get("ok") else f"{label}: {result.get('error')}")
@@ -311,8 +319,8 @@ def show_match_preview_module():
     team_a = a.text_input("Team A", value=st.session_state.get("mp_team_a", "TEAM A"), key="mp_team_a_edit")
     team_b = b.text_input("Team B", value=st.session_state.get("mp_team_b", "TEAM B"), key="mp_team_b_edit")
     c, d = st.columns(2)
-    competition = c.text_input("Tournament / series", value="BBL 2026-27")
-    date_venue = d.text_input("Match date • time • venue", value="")
+    competition = c.text_input("Tournament / series", value=st.session_state.get("mp_competition", ""))
+    date_venue = d.text_input("Match date • time • venue", value=st.session_state.get("mp_date_venue", ""))
     with st.expander("3. Probable playing XIs — editable", expanded=True):
         p1, p2 = st.columns(2)
         players_a = p1.text_area(f"{team_a} players (one per line)", height=250, placeholder="Player 1\nPlayer 2\n...")
@@ -320,19 +328,19 @@ def show_match_preview_module():
         st.caption("Enter the probable XI from the source. This module will not treat an incomplete page's text as a confirmed XI.")
     with st.expander("4. Head-to-head & recent form", expanded=True):
         x1, x2, x3 = st.columns(3)
-        h2h_score = x1.text_input("H2H score", placeholder="3 - 7")
-        form_a = x2.text_input(f"{team_a} recent form", placeholder="L, L, L, W, W")
-        form_b = x3.text_input(f"{team_b} recent form", placeholder="W, L, W, L, W")
-        h2h_label = st.text_input("H2H sample label", value="LAST 10 MATCHES")
-        h2h_note = st.text_input("Additional H2H note", value="")
+        h2h_score = x1.text_input("H2H score", value=st.session_state.get("mp_h2h_score", ""), placeholder="3 - 7")
+        form_a = x2.text_input(f"{team_a} recent form", value=st.session_state.get("mp_form_a", ""), placeholder="L, L, L, W, W")
+        form_b = x3.text_input(f"{team_b} recent form", value=st.session_state.get("mp_form_b", ""), placeholder="W, L, W, L, W")
+        h2h_label = st.text_input("H2H sample label", value=st.session_state.get("mp_h2h_label", "LAST 10 MATCHES"))
+        h2h_note = st.text_input("Additional H2H note", value=st.session_state.get("mp_h2h_note", ""))
     with st.expander("5. Pitch report & venue stats", expanded=True):
         v1, v2, v3 = st.columns(3)
-        ground = v1.text_input("Ground", value="")
-        avg_score = v2.text_input("Average 1st innings", value="")
+        ground = v1.text_input("Ground", value=st.session_state.get("mp_ground", ""))
+        avg_score = v2.text_input("Average 1st innings", value=st.session_state.get("mp_avg_score", ""))
         toss_note = v3.text_input("Toss / chase trend", value="")
         v4, v5, v6 = st.columns(3)
-        pace_wkts = v4.text_input("Pace wickets", value="")
-        spin_wkts = v5.text_input("Spin wickets", value="")
+        pace_wkts = v4.text_input("Pace wickets / share", value=st.session_state.get("mp_pace_wkts", ""))
+        spin_wkts = v5.text_input("Spin wickets / share", value=st.session_state.get("mp_spin_wkts", ""))
         pitch_note = v6.text_input("Pitch report", value="")
     with st.expander("6. Dream11 prediction", expanded=True):
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
