@@ -123,25 +123,28 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
         label = _clean(node.get_text(" ", strip=True)).lower()
         label = re.sub(r"[^a-z ]+", " ", label)
         label = re.sub(r"\s+", " ", label).strip()
-        # Only accept short, explicit team labels. Never classify a large parent
-        # containing both squads by whichever country name appears first.
-        if label in {"ind", "india", "india squad", "ind squad"}:
-            return "India"
-        if label in {"sl", "sri lanka", "sri lanka squad", "sl squad"}:
-            return "Sri Lanka"
-        return ""
+        # Cricbuzz headings may include counters or suffixes (e.g. "IND (15)",
+        # "India Squad", "SL (15)"). Accept a clear one-team label, never a
+        # container that mentions both sides.
+        has_india = bool(re.search(r"\b(ind|india)\b", label))
+        has_sl = bool(re.search(r"\b(sl|sri lanka)\b", label))
+        if has_india == has_sl:
+            return ""
+        return "India" if has_india else "Sri Lanka"
 
     def image_for(anchor):
         node = anchor
-        for _ in range(5):
+        for _ in range(8):
             if node is None:
                 break
             img = node.find("img") if hasattr(node, "find") else None
             if img:
-                src = (img.get("src") or img.get("data-src") or img.get("data-lazy-src")
-                       or img.get("data-original") or img.get("srcset") or "")
+                src = (img.get("data-src") or img.get("data-lazy-src") or
+                       img.get("data-original") or img.get("src") or img.get("srcset") or "")
                 if src:
                     src = src.split(",")[0].strip().split(" ")[0]
+                    if src.startswith("//"):
+                        src = "https:" + src
                     return urljoin(page_url, src)
             node = node.parent
         return ""
