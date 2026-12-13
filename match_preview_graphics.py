@@ -2255,7 +2255,7 @@ def clean_preet_hindi_script(text: str) -> str:
 GITHUB_PIPER_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 GITHUB_PIPER_ONNX_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx")
 GITHUB_PIPER_JSON_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx.json")
-DEFAULT_PREET_ONNX_URL = "https://wizko.online/models/preet_hindi.onnx"
+DEFAULT_PREET_ONNX_URL = "https://github.com/jollyjattjunktion-beep/sports-thumbnail-generator/releases/download/v1.0-voice/preet_hindi.onnx"
 
 
 _LAST_PIPER_DOWNLOAD_ERROR = ""
