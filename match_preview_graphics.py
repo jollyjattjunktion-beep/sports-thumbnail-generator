@@ -164,8 +164,85 @@ def _crex_state_bundle(crex: dict) -> dict:
     }
 
 
+def _crex_visible_bundle(crex: dict) -> dict:
+    """Parse the visible CREX match-up sections from HTML text as a reliable fallback."""
+    html = crex.get("html") or ""
+    soup = BeautifulSoup(html, "html.parser")
+    # Preserve section boundaries rather than flattening every label into one string.
+    lines = [_clean(x) for x in soup.stripped_strings]
+    lines = [x for x in lines if x]
+    text = "\\n".join(lines)
+    title = _clean(crex.get("title", ""))
+    header = title + " " + " ".join(lines[:35])
+
+    matchup = re.search(r"([A-Za-z][A-Za-z .&'-]{1,30})\\s+vs\\s+([A-Za-z][A-Za-z .&'-]{1,30})", header, re.I)
+    team_a = matchup.group(1).strip() if matchup else ""
+    team_b = matchup.group(2).strip() if matchup else ""
+    # The CREX match heading is usually the most reliable team-name source.
+    if not team_a or not team_b:
+        m = re.search(r"#\\s*([A-Z]{2,4})\\s+vs\\s+([A-Z]{2,4}),\\s*([^\\n]+)", text)
+        if m:
+            team_a, team_b = m.group(1), m.group(2)
+
+    def after(label, pattern):
+        m = re.search(pattern, text, re.I | re.S)
+        return _clean(m.group(1)) if m else ""
+
+    date_venue = ""
+    m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\\s*\\d{1,2}\\s+\\w+,?\\s+\\d{1,2}:\\d{2}\\s*(?:AM|PM).*?\\n([^\\n]+)", text, re.I)
+    if m:
+        date_venue = m.group(0).replace("\\n", " • ")
+    else:
+        m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\\s*\\d{1,2}\\s+\\w+,?\\s+\\d{1,2}:\\d{2}\\s*(?:AM|PM)", text, re.I)
+        if m:
+            date_venue = m.group(0)
+
+    ground = after("ground", r"(?:Venue|Ground)\\s*\\n([^\\n]+)")
+    h2h = after("h2h", r"vs Head to Head\\s*\\n\\(Last\\s+\\d+\\s+matches\\)\\s*\\n([0-9]+\\s*-\\s*[0-9]+)")
+    h2h_label = after("h2h label", r"vs Head to Head\\s*\\n\\((Last\\s+\\d+\\s+matches)\\)")
+    form_a = ""
+    form_b = ""
+    # Team form appears under '& Team Form (Last 5 matches)' with W/L markers.
+    form_section = re.search(r"& Team Form\\s*\\(Last 5 matches\\)(.*?)(?:vs Head to Head)", text, re.I | re.S)
+    if form_section:
+        section = form_section.group(1)
+        chunks = re.split(r"(?m)^([^\\n]+)$", section)
+        # Extract compact consecutive W/L tokens and assign by order to the two teams.
+        forms = re.findall(r"(?<![A-Za-z])([WL](?:\\s+[WL]){4})(?![A-Za-z])", section)
+        if len(forms) >= 1: form_a = _clean(forms[0]).replace(" ", ", ")
+        if len(forms) >= 2: form_b = _clean(forms[1]).replace(" ", ", ")
+
+    avg_1st = after("average first innings", r"Avg 1st Inns\\s*\\n([0-9]+)")
+    avg_2nd = after("average second innings", r"Avg 2st Inns\\s*\\n([0-9]+)")
+    win_bat = after("bat first", r"Win Bat first\\s*([0-9]+%)")
+    win_bowl = after("bowl first", r"Win Bowl first\\s*([0-9]+%)")
+    venue_matches = after("venue matches", r"Venue Stats\\s*\\n([0-9]+)\\s*\\nMatches")
+    toss_note = "Bat first " + win_bat + " • Bowl first " + win_bowl if win_bat or win_bowl else ""
+    return {
+        "team_a": team_a or "TEAM A", "team_b": team_b or "TEAM B",
+        "competition": after("series", r"([^\\n]+tour of[^\\n]+20\\d{2})"),
+        "date_venue": date_venue, "ground": ground,
+        "h2h_score": h2h, "h2h_label": h2h_label.upper() if h2h_label else "CREX H2H",
+        "h2h_note": (f"CREX sample: {venue_matches} venue matches" if venue_matches else ""),
+        "form_a": form_a, "form_b": form_b, "avg_score": avg_1st,
+        "toss_note": toss_note, "pace_wkts": "", "spin_wkts": "",
+        "pitch_note": (f"Average 2nd innings: {avg_2nd}" if avg_2nd else ""),
+        "crex_extracted_fields": {
+            "venue_matches": venue_matches, "average_1st_innings": avg_1st,
+            "average_2nd_innings": avg_2nd, "win_bat_first": win_bat,
+            "win_bowl_first": win_bowl
+        }
+    }
+
+
 def parse_source_bundle(crex: dict, icc: dict) -> dict:
     extracted = _crex_state_bundle(crex) if crex.get("ok") else {}
+    visible = _crex_visible_bundle(crex) if crex.get("ok") else {}
+    # Visible CREX page sections are authoritative for the fields explicitly printed
+    # on the page; embedded API payload remains a fallback for additional stats.
+    for key, value in visible.items():
+        if value not in (None, "", [], {}):
+            extracted[key] = value
     icc_data = icc.get("icc_players") or {}
     icc_players = icc_data.get("players") or []
     return {
@@ -300,11 +377,13 @@ def show_match_preview_module():
                 st.session_state["mp_bundle"] = bundle
                 st.session_state["mp_team_a"] = bundle.get("team_a", "TEAM A")
                 st.session_state["mp_team_b"] = bundle.get("team_b", "TEAM B")
+                st.session_state["mp_players_a"] = "\\n".join(bundle.get("players_a", []))
+                st.session_state["mp_players_b"] = "\\n".join(bundle.get("players_b", []))
                 for field, target in (("h2h_score","mp_h2h_score"),("h2h_label","mp_h2h_label"),
                                       ("h2h_note","mp_h2h_note"),("form_a","mp_form_a"),
                                       ("form_b","mp_form_b"),("ground","mp_ground"),
                                       ("avg_score","mp_avg_score"),("pace_wkts","mp_pace_wkts"),
-                                      ("spin_wkts","mp_spin_wkts"),("competition","mp_competition"),
+                                      ("spin_wkts","mp_spin_wkts"),("toss_note","mp_toss_note"),("pitch_note","mp_pitch_note"),("competition","mp_competition"),
                                       ("date_venue","mp_date_venue")):
                     if bundle.get(field) not in (None, ""):
                         st.session_state[target] = str(bundle[field])
@@ -337,11 +416,11 @@ def show_match_preview_module():
         v1, v2, v3 = st.columns(3)
         ground = v1.text_input("Ground", value=st.session_state.get("mp_ground", ""))
         avg_score = v2.text_input("Average 1st innings", value=st.session_state.get("mp_avg_score", ""))
-        toss_note = v3.text_input("Toss / chase trend", value="")
+        toss_note = v3.text_input("Toss / chase trend", value=st.session_state.get("mp_toss_note", ""))
         v4, v5, v6 = st.columns(3)
         pace_wkts = v4.text_input("CREX bowling split (f)", value=st.session_state.get("mp_pace_wkts", ""))
         spin_wkts = v5.text_input("CREX bowling split (s)", value=st.session_state.get("mp_spin_wkts", ""))
-        pitch_note = v6.text_input("Pitch report", value="")
+        pitch_note = v6.text_input("Pitch report", value=st.session_state.get("mp_pitch_note", ""))
     with st.expander("6. Dream11 prediction", expanded=True):
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
         prediction_note = st.text_input("Selection / captaincy note", value="")
