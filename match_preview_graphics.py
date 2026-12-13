@@ -120,17 +120,19 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
     players, seen = [], set()
 
     def marker_team(node):
-        label = _clean(node.get_text(" ", strip=True)).lower()
+        raw = _clean(node.get_text(" ", strip=True)).lower()
+        # Only exact short section labels count. Searching inside arbitrary DIV
+        # text caused every player card under a broad Sri Lanka container to be
+        # labelled Sri Lanka. Remove counters and common heading suffixes first.
+        label = re.sub(r"\\s*\\(\\d+\\)\\s*$", "", raw)
+        label = re.sub(r"\\s+(?:squad|players|team)\\s*$", "", label)
         label = re.sub(r"[^a-z ]+", " ", label)
-        label = re.sub(r"\s+", " ", label).strip()
-        # Cricbuzz headings may include counters or suffixes (e.g. "IND (15)",
-        # "India Squad", "SL (15)"). Accept a clear one-team label, never a
-        # container that mentions both sides.
-        has_india = bool(re.search(r"\b(ind|india)\b", label))
-        has_sl = bool(re.search(r"\b(sl|sri lanka)\b", label))
-        if has_india == has_sl:
-            return ""
-        return "India" if has_india else "Sri Lanka"
+        label = re.sub(r"\\s+", " ", label).strip()
+        if label in {"ind", "india"}:
+            return "India"
+        if label in {"sl", "sri lanka"}:
+            return "Sri Lanka"
+        return ""
 
     def image_for(anchor):
         node = anchor
@@ -155,6 +157,10 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
     # actual markers seen so a bad source layout is diagnosable from the UI.
     for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "span", "a"]):
         if node.name != "a":
+            # Ignore generic containers; only headings or short leaf-like labels
+            # can switch the active team section.
+            if node.name in {"div", "section", "span"} and len(_clean(node.get_text(" ", strip=True))) > 35:
+                continue
             team = marker_team(node)
             if team:
                 current_team = team
@@ -378,17 +384,14 @@ def parse_source_bundle(crex: dict, icc: dict) -> dict:
     if pair:
         extracted["team_a"] = aliases.get(pair.group(1), extracted.get("team_a") or "TEAM A")
         extracted["team_b"] = aliases.get(pair.group(2), extracted.get("team_b") or "TEAM B")
-    if cb_data.get("has_squads") and india_players and sl_players:
-        # Respect the source team ordering, matching the CREX Team A / Team B order.
-        if extracted.get("team_a") == "Sri Lanka":
-            extracted["players_a"] = [p["name"] for p in sl_players]
-            extracted["players_b"] = [p["name"] for p in india_players]
-        else:
-            extracted["players_a"] = [p["name"] for p in india_players]
-            extracted["players_b"] = [p["name"] for p in sl_players]
+    # Preserve independently verified groups even if one side is missing; never
+    # dump all extracted links into a single team's box.
+    if extracted.get("team_a") == "Sri Lanka":
+        extracted["players_a"] = [p["name"] for p in sl_players]
+        extracted["players_b"] = [p["name"] for p in india_players]
     else:
-        extracted["players_a"] = []
-        extracted["players_b"] = []
+        extracted["players_a"] = [p["name"] for p in india_players]
+        extracted["players_b"] = [p["name"] for p in sl_players]
     return {
         **extracted,
         "cricbuzz_players": cb_data.get("players", []),
@@ -577,15 +580,23 @@ def show_match_preview_module():
         prediction_note = st.text_input("Selection / captaincy note", value="")
     bundle_text = bundle.get("raw_excerpt", "")
     cb_players = bundle.get("cricbuzz_players", [])
-    if bundle.get("cricbuzz_lineup_available"):
-        st.success(f"Cricbuzz players grouped: India {len(bundle.get('players_a', []))} • Sri Lanka {len(bundle.get('players_b', []))}")
-        portrait_cols = st.columns(5)
-        for idx, player in enumerate(bundle.get("cricbuzz_players", [])):
-            with portrait_cols[idx % 5]:
-                if player.get("image"):
-                    st.image(player["image"], width=76)
-                st.caption(player.get("name", ""))
-                st.caption(player.get("team", ""))
+    if bundle.get("cricbuzz_players"):
+        cb_data = st.session_state.get("mp_icc", {}).get("cricbuzz_squads", {})
+        st.info(f"Cricbuzz extraction: India {len(cb_data.get('india', []))} • Sri Lanka {len(cb_data.get('sri_lanka', []))} • Unassigned {len(cb_data.get('unassigned', []))} • Portrait URLs {cb_data.get('image_count', 0)}")
+        for group_label, group_players in (("India", cb_data.get("india", [])),
+                                           ("Sri Lanka", cb_data.get("sri_lanka", [])),
+                                           ("Unassigned — needs source verification", cb_data.get("unassigned", []))):
+            if not group_players:
+                continue
+            st.markdown(f"**{group_label} player portraits**")
+            portrait_cols = st.columns(5)
+            for idx, player in enumerate(group_players):
+                with portrait_cols[idx % 5]:
+                    if player.get("image"):
+                        st.image(player["image"], width=76)
+                    else:
+                        st.caption("Portrait unavailable")
+                    st.caption(player.get("name", ""))
     else:
         st.warning("Cricbuzz squad extraction: " + (bundle.get("cricbuzz_note") or "No player profiles were extracted. A green source-fetch status only confirms the page loaded, not that player names were parsed."))
     if st.session_state.get("mp_icc", {}).get("ok"):
