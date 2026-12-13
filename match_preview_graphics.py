@@ -95,7 +95,7 @@ def parse_icc_players(html: str) -> dict:
     for img in soup.find_all("img"):
         name = _clean(img.get("alt") or img.get("title") or "")
         src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
-        if not name or not src or not any(x in src.lower() for x in ("player", "sportz", "icc-cricket")):
+        if not name or not src or not any(x in src.lower() for x in ("/assets/players/", "/players/", "player_")):
             continue
         if name.lower() in {"icc", "icc logo", "header logo"} or "logo" in name.lower():
             continue
@@ -139,7 +139,7 @@ def _crex_state_bundle(crex: dict) -> dict:
         # match player-comparison string; that list is a squad pool, not a confirmed XI.
         player_rows.append({"name": player_name, "crex_id": key, "image": "",
                             "team": "", "status": "CREX squad pool; XI not confirmed"})
-    recent_form = _clean(iv.get("tf") or "")
+    recent_form = ""  # CREX tf is a compact combined form code; do not mislabel it as one team's recent results.
     venue_stats = {
         "venue": venue_name,
         "venue_sample": (pre.get("tcd") or {}).get("v") or [],
