@@ -2258,28 +2258,58 @@ GITHUB_PIPER_JSON_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx.
 DEFAULT_PREET_ONNX_URL = "https://wizko.online/models/preet_hindi.onnx"
 
 
+_LAST_PIPER_DOWNLOAD_ERROR = ""
+
+
 def _ensure_remote_piper_file(env_url_key: str, target_filename: str, default_url: str = "") -> str:
     """Download and cache the Piper model file once from env URL or saved default URL."""
+    global _LAST_PIPER_DOWNLOAD_ERROR
+    _LAST_PIPER_DOWNLOAD_ERROR = ""
     url = os.environ.get(env_url_key, "").strip() or default_url.strip()
     if not url:
         return ""
-    for candidate_dir in (GITHUB_PIPER_MODEL_DIR, os.path.join(tempfile.gettempdir(), "preet_piper_model")):
+    last_err = ""
+    for candidate_dir in (os.path.join(tempfile.gettempdir(), "preet_piper_model"), GITHUB_PIPER_MODEL_DIR):
         try:
             os.makedirs(candidate_dir, exist_ok=True)
             dest = os.path.join(candidate_dir, target_filename)
-            if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
+            if os.path.isfile(dest) and os.path.getsize(dest) > 1024 * 1024:
                 return dest
-            resp = requests.get(url, headers=HEADERS, timeout=90, stream=True)
-            resp.raise_for_status()
+            resp = None
+            for verify_ssl in (True, False):
+                try:
+                    resp = requests.get(
+                        url,
+                        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36", "Accept": "*/*"},
+                        timeout=(15, 300),
+                        stream=True,
+                        verify=verify_ssl,
+                    )
+                    resp.raise_for_status()
+                    break
+                except requests.exceptions.SSLError as ssl_e:
+                    last_err = str(ssl_e)
+                    resp = None
+                    continue
+            if resp is None:
+                continue
             tmp_dest = dest + ".part"
+            total = 0
             with open(tmp_dest, "wb") as out_f:
-                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                for chunk in resp.iter_content(chunk_size=1024 * 512):
                     if chunk:
                         out_f.write(chunk)
+                        total += len(chunk)
+            resp.close()
+            if total < 1024 * 100:
+                last_err = f"Downloaded file from {url} was too small ({total} bytes) — server may have returned an HTML error page."
+                continue
             os.replace(tmp_dest, dest)
             return dest
-        except Exception:
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
             continue
+    _LAST_PIPER_DOWNLOAD_ERROR = last_err
     return ""
 
 
@@ -2383,9 +2413,9 @@ def synthesize_preet_voice(
             onnx_path = onnx_path or local_onnx
             config_path = config_path or local_cfg
         if not onnx_path or not os.path.isfile(onnx_path):
+            detail = f" (Download error from {os.environ.get('PREET_TTS_ONNX_URL') or DEFAULT_PREET_ONNX_URL}: {_LAST_PIPER_DOWNLOAD_ERROR})" if _LAST_PIPER_DOWNLOAD_ERROR else ""
             return None, "", (
-                "models/preet_hindi.onnx not found in the GitHub repo. Add models/preet_hindi.onnx to your repo "
-                "(or set PREET_TTS_ONNX_URL in Render Environment Variables), or switch to Edge-TTS Hindi Neural."
+                f"Could not load preet_hindi.onnx{detail}. Switch to Edge-TTS Hindi Neural or check the model URL."
             )
         try:
             gc.collect()
