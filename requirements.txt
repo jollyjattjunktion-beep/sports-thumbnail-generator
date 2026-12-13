@@ -5,3 +5,6 @@ Pillow>=10.0,<13.0
 beautifulsoup4>=4.12,<5.0
 opencv-python-headless>=4.8,<5.0
 rembg[cpu]>=2.0.60,<3.0
+piper-tts>=1.2.0
+edge-tts>=6.1.12
+imageio-ffmpeg>=0.5.1
