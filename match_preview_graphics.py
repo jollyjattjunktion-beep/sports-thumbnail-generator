@@ -149,7 +149,7 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
         href = node.get("href", "") if node.name == "a" else ""
         if "/profiles/" not in href or not label or len(label) > 55:
             continue
-        name = re.sub(r"\\s*\\([^)]*\\)\\s*$", "", label).strip()
+        name = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
         if not name or name.lower() in {"squad", "support staff"}:
             continue
         key = (current_team, name.lower())
@@ -479,7 +479,7 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
 
 def show_match_preview_module():
     st.header("🎬 Match Preview Graphics Studio")
-    st.caption("New module · CREX match HTML + official ICC scorecard URL · six editable 16:9 broadcast-style graphics · PNG export")
+    st.caption("CREX match HTML + Cricbuzz squad page (player names and portraits) · six editable 16:9 graphics")
     with st.expander("1. Match data sources", expanded=True):
         c1, c2 = st.columns(2)
         crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
@@ -494,8 +494,8 @@ def show_match_preview_module():
                 st.session_state["mp_bundle"] = bundle
                 st.session_state["mp_team_a"] = bundle.get("team_a", "TEAM A")
                 st.session_state["mp_team_b"] = bundle.get("team_b", "TEAM B")
-                st.session_state["mp_players_a"] = "\\n".join(bundle.get("players_a", []))
-                st.session_state["mp_players_b"] = "\\n".join(bundle.get("players_b", []))
+                st.session_state["mp_players_a"] = "\n".join(bundle.get("players_a", []))
+                st.session_state["mp_players_b"] = "\n".join(bundle.get("players_b", []))
                 for field, target in (("h2h_score","mp_h2h_score"),("h2h_label","mp_h2h_label"),
                                       ("h2h_note","mp_h2h_note"),("form_a","mp_form_a"),
                                       ("form_b","mp_form_b"),("ground","mp_ground"),
@@ -519,9 +519,9 @@ def show_match_preview_module():
     date_venue = d.text_input("Match date • time • venue", value=st.session_state.get("mp_date_venue", ""))
     with st.expander("3. Probable playing XIs — editable", expanded=True):
         p1, p2 = st.columns(2)
-        players_a = p1.text_area(f"{team_a} players (one per line)", height=250, placeholder="Player 1\nPlayer 2\n...")
-        players_b = p2.text_area(f"{team_b} players (one per line)", height=250, placeholder="Player 1\nPlayer 2\n...")
-        st.caption("Enter the probable XI from the source. This module will not treat an incomplete page's text as a confirmed XI.")
+        players_a = p1.text_area(f"{team_a} players (one per line)", value=st.session_state.get("mp_players_a", ""), height=250, placeholder="Player 1\nPlayer 2\n...")
+        players_b = p2.text_area(f"{team_b} players (one per line)", value=st.session_state.get("mp_players_b", ""), height=250, placeholder="Player 1\nPlayer 2\n...")
+        st.caption("Cricbuzz squad names are imported automatically. A squad is not a confirmed playing XI; verify the final 11 at toss.")
     with st.expander("4. Head-to-head & recent form", expanded=True):
         x1, x2, x3 = st.columns(3)
         h2h_score = x1.text_input("H2H score", value=st.session_state.get("mp_h2h_score", ""), placeholder="3 - 7")
