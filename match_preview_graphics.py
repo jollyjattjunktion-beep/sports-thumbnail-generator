@@ -5,9 +5,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
+import shutil
+import subprocess
+import tempfile
+import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
@@ -892,8 +897,7 @@ def _build_cricbuzz_result(
     t1_name: str,
     t2_name: str,
     t1_players: list[dict],
-    t2_players: list[dict],
-    unassigned: list[dict],
+    t2_players: list[dict],    unassigned: list[dict],
     team_markers: list[dict],
     method: str,
 ) -> dict:
@@ -1792,8 +1796,7 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             players = ["Use 'Auto-fill balanced Dream11 XI' in Section 6 to populate 11 picks"]
 
         role_colors = {
-            "WK": (68, 218, 255),
-            "BAT": (255, 208, 68),
+            "WK": (68, 218, 255),            "BAT": (255, 208, 68),
             "AR": (255, 152, 62),
             "BOWL": (188, 136, 255),
         }
@@ -1883,6 +1886,302 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             draw.text(((width - (pb[2] - pb[0])) / 2, height - sc(138)), pred_note, font=pf, fill=gold)
 
     return base.convert("RGB")
+
+
+
+# ---------------------------------------------------------------------------
+# PREET HINDI TTS (jollyjattjunktion-beep/tts) + SECTION & COMBINED MP4 ENGINE
+# ---------------------------------------------------------------------------
+
+def clean_preet_hindi_script(text: str) -> str:
+    """Port of PreetHindiTTS Hindi Cricket Auto-Cleaner for natural cricket voiceovers."""
+    s = str(text or "")
+    # Strip SSML/pause/emotion tags like <#0.5#>, [pause 1s], [confident]
+    s = re.sub(r"<#[^>]*#>", " ", s)
+    s = re.sub(r"\[[^\]]*\]", " ", s)
+    # Strip markdown formatting symbols
+    s = re.sub(r"[*_`#>]+", " ", s)
+    # Convert common cricket acronyms & brand names to Devanagari phonetics
+    replacements = [
+        (r"\bPREET\s+SPORTS\b", "प्रीत स्पोर्ट्स"),
+        (r"\bT20(?:I|Is)?\b", "टी-ट्वेंटी"),
+        (r"\bODIs?\b", "ओडीआई"),
+        (r"\bNRR\b", "नेट रन रेट"),
+        (r"\bIPL\b", "आईपीएल"),
+        (r"\bH2H\b", "हेड टू हेड"),
+        (r"\bDream11\b", "ड्रीम इलेवन"),
+        (r"\bWK\b", "विकेटकीपर"),
+        (r"\bXI\b", "इलेवन"),
+        (r"\bVS\b", "वर्सेस"),
+    ]
+    for pat, rep in replacements:
+        s = re.sub(pat, rep, s, flags=re.I)
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"\s+([.,!?।])", r"\1", s)
+    return s
+
+
+def _find_local_piper_model() -> tuple[str, str]:
+    """Locate preet_hindi.onnx and its .json config in the repo or models/ folder."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    search_dirs = [base_dir, os.path.join(base_dir, "models"), os.getcwd(), os.path.join(os.getcwd(), "models")]
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        for fname in ("preet_hindi.onnx", "preet_hindi_voxsherpa.onnx"):
+            onnx_path = os.path.join(d, fname)
+            if os.path.isfile(onnx_path):
+                for cfg_name in (fname + ".json", "preet_hindi.onnx.json", "config.json"):
+                    cfg_path = os.path.join(d, cfg_name)
+                    if os.path.isfile(cfg_path):
+                        return onnx_path, cfg_path
+                return onnx_path, ""
+    return "", ""
+
+
+def synthesize_preet_voice(
+    script_text: str,
+    engine: str = "preet_piper",
+    speed: float = 0.94,
+    sentence_pause: float = 0.45,
+    onnx_path: str = "",
+    config_path: str = "",
+    edge_voice: str = "hi-IN-MadhurNeural",
+) -> tuple[bytes | None, str, str]:
+    """
+    Convert script text to audio bytes (WAV for Piper, MP3 for Edge-TTS).
+    Returns (audio_bytes, extension, error_message).
+    """
+    cleaned = clean_preet_hindi_script(script_text)
+    if not cleaned:
+        return None, "", "Script is empty. Enter text before converting to audio."
+
+    # 1. Custom Preet Hindi Piper (.onnx) voice (matching PreetHindiTTS settings: speed 0.94x => length_scale ~1.06)
+    if engine == "preet_piper":
+        if not onnx_path or not os.path.isfile(onnx_path):
+            local_onnx, local_cfg = _find_local_piper_model()
+            onnx_path = onnx_path or local_onnx
+            config_path = config_path or local_cfg
+        if not onnx_path or not os.path.isfile(onnx_path):
+            return None, "", (
+                "preet_hindi.onnx not found. Upload preet_hindi.onnx + preet_hindi.onnx.json in the "
+                "Voice Settings box above (or switch to Edge-TTS Hindi Neural)."
+            )
+        try:
+            from piper.voice import PiperVoice
+            voice = PiperVoice.load(onnx_path, config_path=config_path or None)
+            length_scale = round(1.0 / max(0.5, min(1.5, float(speed))), 3)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                try:
+                    # piper-tts >= 1.3 SynthesisConfig API
+                    from piper.config import SynthesisConfig
+                    syn_cfg = SynthesisConfig(length_scale=length_scale)
+                    voice.synthesize_wav(cleaned, wf, syn_config=syn_cfg)
+                except Exception:
+                    # piper-tts 1.2 API
+                    voice.synthesize(cleaned, wf, length_scale=length_scale, sentence_silence=float(sentence_pause))
+            data_bytes = buf.getvalue()
+            if len(data_bytes) < 100:
+                return None, "", "Piper generated empty audio. Check that preet_hindi.onnx.json matches the model."
+            return data_bytes, "wav", ""
+        except ImportError:
+            return None, "", "piper-tts is not installed. Add `piper-tts` to requirements.txt or use Edge-TTS Hindi Neural."
+        except Exception as exc:
+            return None, "", f"Preet Piper TTS error: {exc}"
+
+    # 2. Built-in Microsoft Edge-TTS Hindi Neural voice (instant, zero-upload fallback)
+    try:
+        import edge_tts
+
+        rate_pct = int(round((float(speed) - 1.0) * 100))
+        rate_str = f"{rate_pct:+d}%"
+
+        async def _run_edge() -> bytes:
+            comm = edge_tts.Communicate(cleaned, voice=edge_voice, rate=rate_str)
+            chunks = []
+            async for chunk in comm.stream():
+                if chunk.get("type") == "audio":
+                    chunks.append(chunk["data"])
+            return b"".join(chunks)
+
+        try:
+            audio_bytes = asyncio.run(_run_edge())
+        except RuntimeError:
+            loop = asyncio.new_event_loop()
+            try:
+                audio_bytes = loop.run_until_complete(_run_edge())
+            finally:
+                loop.close()
+        if not audio_bytes:
+            return None, "", "Edge-TTS returned empty audio."
+        return audio_bytes, "mp3", ""
+    except ImportError:
+        return None, "", "edge-tts is not installed. Add `edge-tts` to requirements.txt."
+    except Exception as exc:
+        return None, "", f"Edge-TTS error: {exc}"
+
+
+def _resolve_ffmpeg_exe() -> str:
+    """Return system ffmpeg or bundled imageio-ffmpeg binary."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return ""
+
+
+def _build_default_slide_scripts(data: dict) -> dict[str, str]:
+    """Auto-generate tailored Hindi/Hinglish Preet Sports scripts matching each of the 6 slides."""
+    team_a = _clean(data.get("team_a") or "Team A")
+    team_b = _clean(data.get("team_b") or "Team B")
+    comp = _clean(data.get("competition") or f"{team_a} vs {team_b} मुकाबला")
+    ground = _clean(data.get("ground") or "स्टेडियम")
+    avg_score = _clean(data.get("avg_score") or "")
+    toss_note = _clean(data.get("toss_note") or "")
+    h2h_score = _clean(data.get("h2h_score") or "")
+
+    def top_names(raw, count=6):
+        lines = [re.sub(r"\s*\([^)]*\)", "", x).strip() for x in str(raw or "").splitlines() if x.strip()]
+        lines = [re.sub(r"^(?:WK|BAT|AR|ALL|BOWL)\s*[—–\-:]\s*", "", l, flags=re.I) for l in lines]
+        return ", ".join(lines[:count])
+
+    pa_top = top_names(data.get("players_a"), 6)
+    pb_top = top_names(data.get("players_b"), 6)
+    d11_top = top_names(data.get("dream11_players"), 5)
+
+    return {
+        "intro": (
+            f"नमस्कार दोस्तों, स्वागत है PREET SPORTS पर! आज हम बात करेंगे {comp} के बड़े मुकाबले की, "
+            f"जहां {team_a} और {team_b} आमने-सामने होंगी {ground} में। "
+            f"इस वीडियो में हम जानेंगे दोनों टीमों की संभावित प्लेइंग इलेवन, हेड टू हेड रिकॉर्ड, पिच रिपोर्ट और ड्रीम इलेवन प्रेडिक्शन।"
+        ),
+        "team_a": (
+            f"सबसे पहले बात करते हैं {team_a} की संभावित प्लेइंग इलेवन की। "
+            + (f"इस स्क्वाड के प्रमुख खिलाड़ी हैं {pa_top}। " if pa_top else "")
+            + f"बल्लेबाजी और गेंदबाजी का संतुलन {team_a} के लिए इस मैच में निर्णायक रहेगा। फाइनल इलेवन टॉस के बाद कन्फर्म होगी।"
+        ),
+        "team_b": (
+            f"अब नजर डालते हैं {team_b} की संभावित प्लेइंग इलेवन पर। "
+            + (f"टीम के मुख्य चेहरे हैं {pb_top}। " if pb_top else "")
+            + f"{team_b} के पास मैच पलटने वाले ऑलराउंडर और गेंदबाज मौजूद हैं जो मुकाबला रोमांचक बना सकते हैं।"
+        ),
+        "h2h": (
+            f"हेड टू हेड और हालिया फॉर्म की बात करें, "
+            + (f"तो पिछले मुकाबलों में स्कोर {h2h_score} रहा है। " if h2h_score else "तो दोनों टीमों के बीच हमेशा कांटे की टक्कर देखने को मिली है। ")
+            + f"दोनों टीमों के आखिरी पांच मैचों का फॉर्म बताता है कि शुरुआत के ओवर इस मैच की दिशा तय करेंगे।"
+        ),
+        "venue": (
+            f"अब बात करते हैं पिच रिपोर्ट और वेन्यू स्टैट्स की। यह मैच {ground} में खेला जाएगा। "
+            + (f"यहां पहली पारी का औसत स्कोर करीब {avg_score} रन है। " if avg_score else "")
+            + (f"टॉस ट्रेंड देखें तो {toss_note}। " if toss_note else "")
+            + "टॉस जीतने वाली टीम पिच और ओस को ध्यान में रखकर बड़ा फैसला ले सकती है।"
+        ),
+        "dream11": (
+            f"अंत में बात करते हैं Dream11 फैंटेसी प्रेडिक्शन की। "
+            + (f"हमारी संभावित टीम में प्रमुख पिक्स हैं {d11_top}। " if d11_top else "")
+            + "कप्तान और उपकप्तान का चुनाव पिच रिपोर्ट और टॉस के बाद ही फाइनल करें। वीडियो पसंद आए तो PREET SPORTS को सब्सक्राइब जरूर करें!"
+        ),
+    }
+
+
+def render_section_video(
+    image: Image.Image,
+    audio_bytes: bytes,
+    audio_ext: str = "wav",
+    video_size: tuple[int, int] = (1920, 1080),
+    fade_sec: float = 0.35,
+) -> tuple[bytes | None, str]:
+    """Create a synced YouTube MP4 clip where the slide image displays for the exact audio duration."""
+    ffmpeg = _resolve_ffmpeg_exe()
+    if not ffmpeg:
+        return None, "FFmpeg not found. Add `imageio-ffmpeg` to requirements.txt."
+    if not audio_bytes:
+        return None, "Generate or upload audio for this slide first."
+
+    vw, vh = video_size
+    with tempfile.TemporaryDirectory(prefix="preet_sec_") as tmpdir:
+        img_path = os.path.join(tmpdir, "slide.png")
+        aud_path = os.path.join(tmpdir, f"voice.{audio_ext or 'wav'}")
+        out_path = os.path.join(tmpdir, "section.mp4")
+
+        slide = image.convert("RGB")
+        if slide.size != (vw, vh):
+            slide = slide.resize((vw, vh), Image.Resampling.LANCZOS)
+        slide.save(img_path, format="PNG")
+        with open(aud_path, "wb") as f:
+            f.write(audio_bytes)
+
+        # Clean 16:9 H.264 + AAC 48kHz stereo MP4 with fade-in and exact audio length (+0.5s tail)
+        vf = f"scale={vw}:{vh}:flags=lanczos,format=yuv420p,fade=t=in:st=0:d={fade_sec:.2f}"
+        af = "apad=pad_dur=0.5"
+        cmd = [
+            ffmpeg, "-y",
+            "-loop", "1", "-framerate", "24", "-i", img_path,
+            "-i", aud_path,
+            "-vf", vf,
+            "-af", af,
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "20",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-shortest", "-movflags", "+faststart",
+            out_path,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not os.path.isfile(out_path):
+            return None, f"FFmpeg section render failed: {(proc.stderr or '')[-400:]}"
+        with open(out_path, "rb") as f:
+            return f.read(), ""
+
+
+def combine_section_videos(section_mp4s: list[bytes]) -> tuple[bytes | None, str]:
+    """Combine multiple section MP4 clips in order into one seamless YouTube MP4 video."""
+    ffmpeg = _resolve_ffmpeg_exe()
+    if not ffmpeg:
+        return None, "FFmpeg not found. Add `imageio-ffmpeg` to requirements.txt."
+    valid = [b for b in section_mp4s if b]
+    if not valid:
+        return None, "No section videos available to combine."
+    if len(valid) == 1:
+        return valid[0], ""
+
+    with tempfile.TemporaryDirectory(prefix="preet_combine_") as tmpdir:
+        list_path = os.path.join(tmpdir, "concat.txt")
+        out_path = os.path.join(tmpdir, "combined.mp4")
+        lines = []
+        for idx, clip_bytes in enumerate(valid):
+            clip_path = os.path.join(tmpdir, f"part_{idx:02d}.mp4")
+            with open(clip_path, "wb") as f:
+                f.write(clip_bytes)
+            lines.append(f"file '{clip_path}'\n")
+        with open(list_path, "w", encoding="utf-8") as f:
+            f.writelines(lines)
+
+        # Stream-copy concat works losslessly & instantly because all section clips share identical codecs/fps/sample rate
+        cmd = [
+            ffmpeg, "-y",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+            "-c", "copy", "-movflags", "+faststart",
+            out_path,
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        if proc.returncode != 0 or not os.path.isfile(out_path):
+            # Fallback to re-encode if resolutions differed between sections
+            cmd_re = [
+                ffmpeg, "-y",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+                "-movflags", "+faststart",
+                out_path,
+            ]
+            proc = subprocess.run(cmd_re, capture_output=True, text=True, timeout=240)
+            if proc.returncode != 0 or not os.path.isfile(out_path):
+                return None, f"FFmpeg combine failed: {(proc.stderr or '')[-400:]}"
+        with open(out_path, "rb") as f:
+            return f.read(), ""
 
 
 def show_match_preview_module():
@@ -2056,12 +2355,6 @@ def show_match_preview_module():
         index=0,
         key="mp_export_resolution",
     )
-    # Default to PREET SPORTS' primary YouTube broadcast palette while allowing
-    # the user to switch themes and have Streamlit retain that choice per session.
-    st.session_state.setdefault(
-        "mp_color_theme",
-        "YouTube Prime Broadcast (Electric Blue • Crimson • Gold)",
-    )
     color_theme = r2.selectbox(
         "YouTube colour combination",
         list(YOUTUBE_COLOR_THEMES.keys()),
@@ -2075,20 +2368,257 @@ def show_match_preview_module():
     if st.button(f"✨ Render all 6 graphics ({out_w} × {out_h})", type="primary", use_container_width=True):
         with st.spinner(f"Rendering {out_w} × {out_h} YouTube PNG graphics..."):
             cache = st.session_state.get("mp_portrait_cache", {})
-            rendered = [(name, render_card(kind, data, width=out_w, height=out_h, portrait_cache=cache)) for kind, name in zip(kinds, names)]
+            rendered = [(kind, name, render_card(kind, data, width=out_w, height=out_h, portrait_cache=cache)) for kind, name in zip(kinds, names)]
             st.session_state["mp_rendered"] = rendered
-    for name, image in st.session_state.get("mp_rendered", []):
-        with st.expander(name, expanded=True):
-            st.image(image, use_container_width=True)
-            buf = io.BytesIO()
-            image.save(buf, format="PNG", optimize=True)
-            st.download_button(f"Download {name} PNG", data=buf.getvalue(), file_name=re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", mime="image/png", use_container_width=True, key="dl_" + name)
+            # Auto-populate default slide scripts if empty
+            defaults = _build_default_slide_scripts(data)
+            for k, txt in defaults.items():
+                if not st.session_state.get(f"mp_script_{k}"):
+                    st.session_state[f"mp_script_{k}"] = txt
+
+    st.session_state.setdefault("mp_slide_audio", {})
+    st.session_state.setdefault("mp_slide_video", {})
+    st.session_state.setdefault("mp_combined_video", None)
+    st.session_state.setdefault("mp_piper_onnx_path", "")
+    st.session_state.setdefault("mp_piper_cfg_path", "")
+
     if st.session_state.get("mp_rendered"):
+        st.divider()
+        st.subheader("8. Preet Hindi TTS Voiceover & YouTube Video Studio")
+        with st.expander("🎙️ Voice & Video Settings (Preet Hindi Piper .onnx / Edge-TTS)", expanded=True):
+            local_onnx, local_cfg = _find_local_piper_model()
+            v1, v2, v3 = st.columns(3)
+            tts_mode_label = v1.selectbox(
+                "Voice engine",
+                [
+                    "Preet Hindi Piper (.onnx — jollyjattjunktion-beep/tts)",
+                    "Edge-TTS Hindi Neural (hi-IN-MadhurNeural)",
+                    "Edge-TTS Hindi Female (hi-IN-SwaraNeural)",
+                ],
+                index=0 if (local_onnx or st.session_state.get("mp_piper_onnx_path")) else 1,
+                key="mp_tts_engine",
+            )
+            tts_speed = v2.slider("Voice speed (Preet default 0.94x)", 0.75, 1.25, 0.94, 0.02, key="mp_tts_speed")
+            vid_res_label = v3.selectbox(
+                "Video export resolution",
+                ["Full HD (1920 × 1080) — Fast", "4K UHD (3840 × 2160) — YouTube 4K"],
+                index=0,
+                key="mp_video_res",
+            )
+            vid_size = (3840, 2160) if vid_res_label.startswith("4K") else (1920, 1080)
+
+            if tts_mode_label.startswith("Preet Hindi Piper"):
+                if local_onnx:
+                    st.success(f"Custom Preet voice model detected: `{os.path.basename(local_onnx)}`")
+                else:
+                    st.info("Upload your `preet_hindi.onnx` and `preet_hindi.onnx.json` once (or commit them to `models/` in your repo).")
+                u1, u2 = st.columns(2)
+                up_onnx = u1.file_uploader("Upload preet_hindi.onnx", type=["onnx"], key="mp_up_onnx")
+                up_cfg = u2.file_uploader("Upload preet_hindi.onnx.json", type=["json"], key="mp_up_cfg")
+                if up_onnx is not None:
+                    tmp_dir = os.path.join(tempfile.gettempdir(), "preet_piper_model")
+                    os.makedirs(tmp_dir, exist_ok=True)
+                    p_onnx = os.path.join(tmp_dir, "preet_hindi.onnx")
+                    with open(p_onnx, "wb") as f:
+                        f.write(up_onnx.getvalue())
+                    st.session_state["mp_piper_onnx_path"] = p_onnx
+                if up_cfg is not None:
+                    tmp_dir = os.path.join(tempfile.gettempdir(), "preet_piper_model")
+                    os.makedirs(tmp_dir, exist_ok=True)
+                    p_cfg = os.path.join(tmp_dir, "preet_hindi.onnx.json")
+                    with open(p_cfg, "wb") as f:
+                        f.write(up_cfg.getvalue())
+                    st.session_state["mp_piper_cfg_path"] = p_cfg
+
+            if st.button("📝 Auto-write Hindi/Hinglish scripts for all 6 images", use_container_width=True):
+                defaults = _build_default_slide_scripts(data)
+                for k, txt in defaults.items():
+                    st.session_state[f"mp_script_{k}"] = txt
+                st.success("All 6 section scripts updated from fetched match data.")
+
+        engine_key = "preet_piper" if tts_mode_label.startswith("Preet Hindi Piper") else "edge_tts"
+        edge_voice_id = "hi-IN-SwaraNeural" if "Swara" in tts_mode_label else "hi-IN-MadhurNeural"
+
+        rendered_items = st.session_state["mp_rendered"]
+        # Handle legacy 2-tuple session state cleanly if present
+        norm_rendered = []
+        for idx, item in enumerate(rendered_items):
+            if len(item) == 3:
+                norm_rendered.append(item)
+            else:
+                norm_rendered.append((kinds[idx] if idx < len(kinds) else f"slide_{idx}", item[0], item[1]))
+
+        for kind, name, image in norm_rendered:
+            slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+            st.session_state.setdefault(f"mp_script_{kind}", _build_default_slide_scripts(data).get(kind, ""))
+            with st.expander(name, expanded=True):
+                st.image(image, use_container_width=True)
+                buf = io.BytesIO()
+                image.save(buf, format="PNG", optimize=True)
+                st.download_button(
+                    f"Download {name} PNG", data=buf.getvalue(),
+                    file_name=slug + ".png", mime="image/png",
+                    use_container_width=True, key="dl_" + slug,
+                )
+
+                # Per-image script box + Audio Convert + Section Video builder
+                script_val = st.text_area(
+                    f"Script for {name} (spoken while this image is shown)",
+                    key=f"mp_script_{kind}",
+                    height=105,
+                    placeholder="Enter Hindi / Hinglish narration for this slide...",
+                )
+                b1, b2 = st.columns(2)
+                if b1.button(f"🎙️ Convert Script to Audio ({name})", key=f"btn_aud_{kind}", use_container_width=True):
+                    with st.spinner(f"Generating voiceover for {name}..."):
+                        a_bytes, a_ext, a_err = synthesize_preet_voice(
+                            script_val,
+                            engine=engine_key,
+                            speed=tts_speed,
+                            onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
+                            config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                            edge_voice=edge_voice_id,
+                        )
+                        if a_err:
+                            st.error(a_err)
+                        else:
+                            st.session_state["mp_slide_audio"][kind] = (a_bytes, a_ext)
+                            st.success(f"Audio ready for {name} ({a_ext.upper()}).")
+
+                # Allow uploading a WAV/MP3 created in the PreetHindiTTS Android app directly
+                up_aud = st.file_uploader(
+                    f"Or upload WAV/MP3 from PreetHindiTTS app ({name})",
+                    type=["wav", "mp3", "m4a"],
+                    key=f"up_aud_{kind}",
+                )
+                if up_aud is not None:
+                    ext = up_aud.name.rsplit(".", 1)[-1].lower() if "." in up_aud.name else "wav"
+                    st.session_state["mp_slide_audio"][kind] = (up_aud.getvalue(), ext)
+
+                audio_entry = st.session_state["mp_slide_audio"].get(kind)
+                if audio_entry:
+                    a_bytes, a_ext = audio_entry
+                    st.audio(a_bytes, format=f"audio/{'mpeg' if a_ext == 'mp3' else a_ext}")
+                    st.download_button(
+                        f"⬇️ Download {name} Audio (.{a_ext})",
+                        data=a_bytes, file_name=f"{slug}.{a_ext}",
+                        mime="audio/mpeg" if a_ext == "mp3" else "audio/wav",
+                        use_container_width=True, key=f"dl_aud_{kind}",
+                    )
+
+                if b2.button(f"🎬 Make Section Video ({name})", key=f"btn_vid_{kind}", use_container_width=True):
+                    # Auto-generate audio first if user clicked Make Section Video directly
+                    if not st.session_state["mp_slide_audio"].get(kind):
+                        with st.spinner(f"Generating audio for {name}..."):
+                            a_bytes, a_ext, a_err = synthesize_preet_voice(
+                                script_val,
+                                engine=engine_key,
+                                speed=tts_speed,
+                                onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
+                                config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                                edge_voice=edge_voice_id,
+                            )
+                            if a_err:
+                                st.error(a_err)
+                            else:
+                                st.session_state["mp_slide_audio"][kind] = (a_bytes, a_ext)
+                    audio_entry = st.session_state["mp_slide_audio"].get(kind)
+                    if audio_entry:
+                        with st.spinner(f"Rendering {vid_size[0]}×{vid_size[1]} MP4 for {name}..."):
+                            v_bytes, v_err = render_section_video(image, audio_entry[0], audio_entry[1], video_size=vid_size)
+                            if v_err:
+                                st.error(v_err)
+                            else:
+                                st.session_state["mp_slide_video"][kind] = v_bytes
+                                st.success(f"Section video ready for {name}!")
+
+                sec_vid = st.session_state["mp_slide_video"].get(kind)
+                if sec_vid:
+                    st.video(sec_vid)
+                    st.download_button(
+                        f"⬇️ Download {name} Video (MP4)",
+                        data=sec_vid, file_name=f"{slug}.mp4", mime="video/mp4",
+                        use_container_width=True, key=f"dl_vid_{kind}",
+                    )
+
+        st.divider()
+        st.subheader("9. Combine all sections into one YouTube video")
+        c_all1, c_all2 = st.columns(2)
+        if c_all1.button("🎙️ Convert All 6 Scripts to Audio", use_container_width=True):
+            with st.spinner("Generating voiceovers for all 6 sections..."):
+                ok_n = 0
+                for kind, name, _ in norm_rendered:
+                    s_txt = st.session_state.get(f"mp_script_{kind}", "")
+                    a_bytes, a_ext, a_err = synthesize_preet_voice(
+                        s_txt, engine=engine_key, speed=tts_speed,
+                        onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
+                        config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                        edge_voice=edge_voice_id,
+                    )
+                    if a_err:
+                        st.warning(f"{name}: {a_err}")
+                    else:
+                        st.session_state["mp_slide_audio"][kind] = (a_bytes, a_ext)
+                        ok_n += 1
+                if ok_n:
+                    st.success(f"Generated audio for {ok_n}/{len(norm_rendered)} sections.")
+
+        if c_all2.button("🎬 Build & Combine All Sections Into 1 Video (MP4)", type="primary", use_container_width=True):
+            with st.spinner(f"Building missing section clips & combining into one {vid_size[0]}×{vid_size[1]} YouTube MP4..."):
+                clips_in_order = []
+                for kind, name, image in norm_rendered:
+                    sec_clip = st.session_state["mp_slide_video"].get(kind)
+                    if not sec_clip:
+                        audio_entry = st.session_state["mp_slide_audio"].get(kind)
+                        if not audio_entry:
+                            s_txt = st.session_state.get(f"mp_script_{kind}", "")
+                            if s_txt.strip():
+                                a_bytes, a_ext, a_err = synthesize_preet_voice(
+                                    s_txt, engine=engine_key, speed=tts_speed,
+                                    onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
+                                    config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                                    edge_voice=edge_voice_id,
+                                )
+                                if not a_err and a_bytes:
+                                    st.session_state["mp_slide_audio"][kind] = (a_bytes, a_ext)
+                                    audio_entry = (a_bytes, a_ext)
+                                else:
+                                    st.warning(f"Skipped {name}: {a_err}")
+                        if audio_entry:
+                            sec_clip, v_err = render_section_video(image, audio_entry[0], audio_entry[1], video_size=vid_size)
+                            if not v_err and sec_clip:
+                                st.session_state["mp_slide_video"][kind] = sec_clip
+                            else:
+                                st.warning(f"Skipped {name}: {v_err}")
+                    if sec_clip:
+                        clips_in_order.append(sec_clip)
+                if clips_in_order:
+                    combined_bytes, c_err = combine_section_videos(clips_in_order)
+                    if c_err:
+                        st.error(c_err)
+                    else:
+                        st.session_state["mp_combined_video"] = combined_bytes
+                        st.success(f"Combined {len(clips_in_order)} sections into one synced YouTube MP4!")
+                else:
+                    st.error("No section videos were generated. Check your voice settings or scripts above.")
+
+        if st.session_state.get("mp_combined_video"):
+            st.video(st.session_state["mp_combined_video"])
+            st.download_button(
+                "⬇️ Download Complete Combined YouTube Video (MP4)",
+                data=st.session_state["mp_combined_video"],
+                file_name=f"preet-sports-{re.sub(r'[^a-z0-9]+', '-', (team_a + '-vs-' + team_b).lower()).strip('-')}-preview.mp4",
+                mime="video/mp4",
+                type="primary",
+                use_container_width=True,
+                key="dl_combined_mp4",
+            )
+
         import zipfile
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for name, image in st.session_state["mp_rendered"]:
+            for _, name, image in norm_rendered:
                 png = io.BytesIO()
                 image.save(png, format="PNG", optimize=True)
                 archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", png.getvalue())
-        st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_buffer.getvalue(), file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", type="primary", use_container_width=True)
+        st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_buffer.getvalue(), file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", use_container_width=True)
