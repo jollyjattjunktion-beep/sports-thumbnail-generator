@@ -897,7 +897,8 @@ def _build_cricbuzz_result(
     t1_name: str,
     t2_name: str,
     t1_players: list[dict],
-    t2_players: list[dict],    unassigned: list[dict],
+    t2_players: list[dict],
+    unassigned: list[dict],
     team_markers: list[dict],
     method: str,
 ) -> dict:
@@ -987,11 +988,143 @@ def _crex_state_bundle(crex: dict) -> dict:
     }
 
 
+def _parse_crex_recent_matches(text: str) -> list[str]:
+    """Extract 'Recent Matches on <Venue>' rows from CREX HTML/text."""
+    m_sec = re.search(
+        r"Recent\s+Matches\s+on\s*\n[^\n]+\n(.*?)(?:\n(?:Umpires|Team\s+Comparison|IND\s+vs|Head\s+to\s+Head|Playing\s+XI|Squads|Fantasy|Disclaimer|More\s+Matches)\b|$)",
+        text,
+        re.I | re.S,
+    )
+    if not m_sec:
+        m_sec = re.search(r"Recent\s+Matches\s+on[^\n]*\n(.*?)(?:\nUmpires\b|$)", text, re.I | re.S)
+    if not m_sec:
+        return []
+
+    block = m_sec.group(1)
+    raw_lines = [_clean(x) for x in block.splitlines() if _clean(x)]
+    # Stop if another major section header appears
+    cleaned_lines = []
+    for ln in raw_lines:
+        if re.search(r"(?:Team\s+Comparison|Head\s+to\s+Head|Umpires|Venue\s+Stats|Pitch\s+Report|Weather)", ln, re.I):
+            break
+        cleaned_lines.append(ln)
+
+    score_re = re.compile(r"^\d{1,3}(?:/\d{1,2})?$")
+    over_re = re.compile(r"^\d{1,2}\.\d$")
+    team_code_re = re.compile(r"^[A-Z]{2,6}(?:-[A-Z0-9]{1,3})?$")
+    won_re = re.compile(r"\b(?:won|tied|abandoned|no\s+result|draw)\b", re.I)
+
+    matches = []
+    # Walk through lines looking for "<Result> Won" anchors which sit right in the middle of each CREX match row
+    used_indices = set()
+    for idx, ln in enumerate(cleaned_lines):
+        if not won_re.search(ln) or len(ln) > 45:
+            continue
+        # Left side (before idx): team1 code, score1, overs1
+        left_slice = cleaned_lines[max(0, idx - 5):idx]
+        # Right side (after idx): match label (e.g. "3rd ODI, SA vs IND 2025"), team2 code, overs2/score2
+        right_slice = cleaned_lines[idx + 1:min(len(cleaned_lines), idx + 7)]
+
+        t1, sc1, ov1 = "", "", ""
+        for tok in reversed(left_slice):
+            if over_re.match(tok) and not ov1:
+                ov1 = tok
+            elif score_re.match(tok) and not sc1 and (("/" in tok) or int(tok) >= 20):
+                sc1 = tok
+            elif team_code_re.match(tok) and sc1 and not t1:
+                t1 = tok
+                break
+
+        match_label, t2, sc2, ov2 = "", "", "", ""
+        for tok in right_slice:
+            if not match_label and re.search(r"(?:ODI|T20|Test|WC|Cup|IPL|BBL|PSL|League|Tour|20\d{2})", tok, re.I) and not team_code_re.match(tok):
+                match_label = tok
+            elif team_code_re.match(tok) and not t2:
+                t2 = tok
+            elif over_re.match(tok) and not ov2:
+                ov2 = tok
+            elif score_re.match(tok) and not sc2 and (("/" in tok) or int(tok) >= 20):
+                sc2 = tok
+            elif t2 and sc2 and team_code_re.match(tok) and tok == t2:
+                break  # trailing duplicate team code at end of CREX row
+
+        if t1 and sc1 and t2 and sc2 and idx not in used_indices:
+            used_indices.add(idx)
+            s1_str = f"{t1} {sc1}" + (f" ({ov1})" if ov1 else "")
+            s2_str = f"{t2} {sc2}" + (f" ({ov2})" if ov2 else "")
+            row = f"{s1_str} vs {s2_str} • {ln}" + (f" • {match_label}" if match_label else "")
+            if row not in matches:
+                matches.append(row)
+        if len(matches) >= 5:
+            break
+    return matches
+
+
+def _parse_crex_team_comparison(text: str) -> list[str]:
+    """Extract CREX Team Comparison rows: Matches Played, Win %, Avg Score, Highest Score, Lowest Score."""
+    m_sec = re.search(r"Team\s+Comparison(.*?)(?:\n(?:Recent\s+Matches|Venue\s+Stats|Pitch\s+Report|Umpires|Playing\s+XI)\b|$)", text, re.I | re.S)
+    search_blob = m_sec.group(1) if m_sec else text
+    metrics = [
+        ("Matches Played", r"([0-9]+)\s*\n\s*Matches\s+Played\s*\n\s*([0-9]+)"),
+        ("Win %", r"([0-9]+%)\s*\n\s*Win\s*\n\s*([0-9]+%)"),
+        ("Avg Score", r"([0-9]+(?:\.[0-9]+)?)\s*\n\s*Avg\s+Score\s*\n\s*([0-9]+(?:\.[0-9]+)?)"),
+        ("Highest Score", r"([0-9]+(?:/[0-9]+)?)\s*\n\s*Highest\s+Score\s*\n\s*([0-9]+(?:/[0-9]+)?)"),
+        ("Lowest Score", r"([0-9]+(?:/[0-9]+)?)\s*\n\s*Lowest\s+Score\s*\n\s*([0-9]+(?:/[0-9]+)?)"),
+    ]
+    rows = []
+    for label, pat in metrics:
+        m = re.search(pat, search_blob, re.I)
+        if not m:
+            # Also support single-line pasted spacing: "10 Matches Played 10"
+            inline_pat = pat.replace(r"\s*\n\s*", r"\s+")
+            m = re.search(inline_pat, search_blob, re.I)
+        if m:
+            rows.append(f"{label} | {_clean(m.group(1))} | {_clean(m.group(2))}")
+    return rows
+
+
+def _parse_crex_pace_spin(text: str) -> tuple[str, str]:
+    """Extract Pace vs Spin wicket count and percentage from CREX HTML/text."""
+    pace_wkt, pace_pct = "", ""
+    spin_wkt, spin_pct = "", ""
+
+    # Pattern A: CREX standard block:
+    # Pace \n 70 Wkt \n 67% \n 33% \n Spin \n 35 Wkt
+    m_block = re.search(
+        r"Pace\s+([0-9]+)\s*Wkts?\s+([0-9]+%)\s+([0-9]+%)\s+Spin\s+([0-9]+)\s*Wkts?",
+        text,
+        re.I | re.S,
+    )
+    if m_block:
+        pace_wkt, pace_pct, spin_pct, spin_wkt = m_block.group(1), m_block.group(2), m_block.group(3), m_block.group(4)
+    else:
+        # Pattern B: Pace 70 Wkt (67%) ... Spin 35 Wkt (33%)
+        mp = re.search(r"Pace\s*[:\-]?\s*([0-9]+)\s*Wkts?(?:\s*[\(\s]\s*([0-9]+%)\s*\)?)?", text, re.I | re.S)
+        ms = re.search(r"Spin\s*[:\-]?\s*([0-9]+)\s*Wkts?(?:\s*[\(\s]\s*([0-9]+%)\s*\)?)?", text, re.I | re.S)
+        if mp:
+            pace_wkt, pace_pct = mp.group(1), mp.group(2) or ""
+        if ms:
+            spin_wkt, spin_pct = ms.group(1), ms.group(2) or ""
+        # Check if percentages appeared right between Pace and Spin
+        if pace_wkt and spin_wkt and (not pace_pct or not spin_pct):
+            pcts = re.findall(r"([0-9]+%)", text[text.lower().find("pace"):text.lower().find("spin") + 40])
+            if len(pcts) >= 2:
+                pace_pct = pace_pct or pcts[0]
+                spin_pct = spin_pct or pcts[1]
+
+    pace_str = f"{pace_wkt} Wkt ({pace_pct})" if (pace_wkt and pace_pct) else (f"{pace_wkt} Wkt" if pace_wkt else "")
+    spin_str = f"{spin_wkt} Wkt ({spin_pct})" if (spin_wkt and spin_pct) else (f"{spin_wkt} Wkt" if spin_wkt else "")
+    return pace_str, spin_str
+
+
 def _crex_visible_bundle(crex: dict) -> dict:
-    """Parse the visible CREX match-up sections from HTML text as a reliable fallback."""
+    """Parse the visible CREX match-up, venue, pace/spin, weather, recent matches & team comparison sections."""
     html = crex.get("html") or ""
-    soup = BeautifulSoup(html, "html.parser")
-    lines = [_clean(x) for x in soup.stripped_strings]
+    if "<" in html and ">" in html:
+        soup = BeautifulSoup(html, "html.parser")
+        lines = [_clean(x) for x in soup.stripped_strings]
+    else:
+        lines = [_clean(x) for x in html.splitlines()]
     lines = [x for x in lines if x]
     text = "\n".join(lines)
 
@@ -1001,7 +1134,7 @@ def _crex_visible_bundle(crex: dict) -> dict:
     team_a = TEAM_ALIASES.get(code_pair.group(1), "") if code_pair else ""
     team_b = TEAM_ALIASES.get(code_pair.group(2), "") if code_pair else ""
     if not team_a or not team_b:
-        m = re.search(r"#\s*([A-Z]{2,5})\s+vs\s+([A-Z]{2,5}),", text)
+        m = re.search(r"(?:#\s*)?([A-Z]{2,5})\s+vs\s+([A-Z]{2,5})\s+(?:Team\s+Comparison|Weather|Head\s+to\s+Head|,)", text)
         if m:
             team_a = team_a or TEAM_ALIASES.get(m.group(1).lower(), m.group(1))
             team_b = team_b or TEAM_ALIASES.get(m.group(2).lower(), m.group(2))
@@ -1019,7 +1152,12 @@ def _crex_visible_bundle(crex: dict) -> dict:
         if m:
             date_venue = m.group(0)
 
-    ground = date_venue.split("•")[-1].strip() if "•" in date_venue else after("ground", r"(?:Venue|Ground)\s*\n([^\n]+)")
+    ground = date_venue.split("•")[-1].strip() if "•" in date_venue else ""
+    if not ground:
+        ground = after("recent matches venue", r"Recent\s+Matches\s+on\s*\n([^\n]+)")
+    if not ground:
+        ground = after("ground", r"(?:Venue|Ground)\s*\n([^\n]+)")
+
     h2h = after("h2h", r"vs Head to Head\s*\n\(Last\s+\d+\s+matches\)\s*\n([0-9]+\s*-\s*[0-9]+)")
     h2h_label = after("h2h label", r"vs Head to Head\s*\n\((Last\s+\d+\s+matches)\)")
     form_a = ""
@@ -1033,34 +1171,115 @@ def _crex_visible_bundle(crex: dict) -> dict:
         if len(forms) >= 2:
             form_b = _clean(forms[1]).replace(" ", ", ")
 
-    avg_1st = after("average first innings", r"Avg 1st Inns\s*\n([0-9]+)")
-    avg_2nd = after("average second innings", r"Avg 2st Inns\s*\n([0-9]+)")
-    win_bat = after("bat first", r"Win Bat first\s*([0-9]+%)")
-    win_bowl = after("bowl first", r"Win Bowl first\s*([0-9]+%)")
-    venue_matches = after("venue matches", r"Venue Stats\s*\n([0-9]+)\s*\nMatches")
+    avg_1st = after("average first innings", r"Avg\s+1st\s+Inns\s+([0-9]+)")
+    avg_2nd = after("average second innings", r"Avg\s+2(?:nd|st)\s+Inns\s+([0-9]+)")
+    win_bat = after("bat first", r"Win\s+Bat\s+first\s+([0-9]+%)")
+    win_bowl = after("bowl first", r"Win\s+Bowl\s+first\s+([0-9]+%)")
+    venue_matches = after("venue matches", r"Venue\s+Stats\s+([0-9]+)\s+Matches")
+
+    # Extended venue records (Highest/Lowest Total, Highest Chased, Lowest Defended)
+    def _extract_venue_record(label_pat: str) -> str:
+        m_rec = re.search(
+            label_pat + r"\s+(?:by\s+([^\n]+?)\s+)?([0-9]+[-/][0-9]+)",
+            text,
+            re.I | re.S,
+        )
+        if not m_rec:
+            return ""
+        by_str = _clean(m_rec.group(1) or "")
+        val_str = _clean(m_rec.group(2) or "")
+        return f"{val_str} ({by_str})" if by_str else val_str
+
+    highest_total = _extract_venue_record(r"Highest\s+Total")
+    lowest_total = _extract_venue_record(r"Lowest\s+Total")
+    highest_chased = _extract_venue_record(r"Highest\s+Chased")
+    lowest_defended = _extract_venue_record(r"Lowest\s+Defended")
+
+    record_parts = []
+    if highest_total:
+        record_parts.append(f"Highest: {highest_total}")
+    if lowest_total:
+        record_parts.append(f"Lowest: {lowest_total}")
+    if highest_chased:
+        record_parts.append(f"Chased: {highest_chased}")
+    if lowest_defended:
+        record_parts.append(f"Defended: {lowest_defended}")
+    venue_records = "  •  ".join(record_parts)
+
+    # Weather extraction
+    temp_val = after("temp", r"([0-9]+(?:\.[0-9]+)?\s*°\s*C)")
+    hum_val = after("humidity", r"([0-9]+%)\s*\(?Humidity\)?")
+    rain_val = after("rain", r"([0-9]+\s*%)\s*(?:Chance|chance)")
+    cond_val = after("weather cond", r"expected\s+to\s+remain\s+([A-Za-z ]+?)\s+with")
+    if not cond_val:
+        m_cond = re.search(r"\b(Hazy sunshine|Clear sky|Partly cloudy|Mostly cloudy|Overcast|Sunny|Light rain|Scattered showers)\b", text, re.I)
+        cond_val = _clean(m_cond.group(1)) if m_cond else ""
+    weather_parts = []
+    if temp_val:
+        weather_parts.append(temp_val.replace(" ", ""))
+    if cond_val:
+        weather_parts.append(cond_val)
+    if hum_val:
+        weather_parts.append(f"{hum_val} Humidity")
+    if rain_val:
+        weather_parts.append(f"{rain_val.replace(' ', '')} Rain")
+    weather_note = " • ".join(weather_parts)
+
+    # Pace vs Spin wickets
+    pace_wkts, spin_wkts = _parse_crex_pace_spin(text)
+
+    # Recent Matches at Venue
+    recent_matches_list = _parse_crex_recent_matches(text)
+    recent_matches = "\n".join(recent_matches_list)
+
+    # Team Comparison (Overall / On Venue)
+    team_comp_list = _parse_crex_team_comparison(text)
+    team_comparison = "\n".join(team_comp_list)
+
     toss_note = "Bat first " + win_bat + " • Bowl first " + win_bowl if win_bat or win_bowl else ""
+    pitch_parts = []
+    if avg_2nd:
+        pitch_parts.append(f"Avg 2nd Inns: {avg_2nd}")
+    if pace_wkts and spin_wkts:
+        pitch_parts.append(f"Pace {pace_wkts} vs Spin {spin_wkts}")
+    if weather_note:
+        pitch_parts.append(weather_note)
+    pitch_note = " • ".join(pitch_parts)
+
     return {
         "team_a": team_a or "TEAM A", "team_b": team_b or "TEAM B",
         "competition": after("series", r"([^\n]+tour of[^\n]+20\d{2})"),
         "date_venue": date_venue, "ground": ground,
         "h2h_score": h2h, "h2h_label": h2h_label.upper() if h2h_label else "CREX H2H",
         "h2h_note": (f"CREX sample: {venue_matches} venue matches" if venue_matches else ""),
-        "form_a": form_a, "form_b": form_b, "avg_score": avg_1st,
-        "toss_note": toss_note, "pace_wkts": "", "spin_wkts": "",
-        "pitch_note": (f"Average 2nd innings: {avg_2nd}" if avg_2nd else ""),
+        "form_a": form_a, "form_b": form_b, "avg_score": avg_1st, "avg_2nd_score": avg_2nd,
+        "toss_note": toss_note, "pace_wkts": pace_wkts, "spin_wkts": spin_wkts,
+        "pitch_note": pitch_note,
+        "weather_note": weather_note,
+        "venue_records": venue_records,
+        "recent_matches": recent_matches,
+        "team_comparison": team_comparison,
         "venue_stats": {
             "venue": ground, "matches": venue_matches,
             "average_1st_innings": avg_1st, "average_2nd_innings": avg_2nd,
             "win_bat_first": win_bat, "win_bowl_first": win_bowl,
+            "highest_total": highest_total, "lowest_total": lowest_total,
+            "highest_chased": highest_chased, "lowest_defended": lowest_defended,
+            "pace_wickets": pace_wkts, "spin_wickets": spin_wkts,
+            "weather": weather_note,
+            "recent_matches": recent_matches_list,
+            "team_comparison": team_comp_list,
             "source": "CREX match HTML"
         },
         "crex_extracted_fields": {
             "venue_matches": venue_matches, "average_1st_innings": avg_1st,
             "average_2nd_innings": avg_2nd, "win_bat_first": win_bat,
-            "win_bowl_first": win_bowl
+            "win_bowl_first": win_bowl, "pace_wkts": pace_wkts,
+            "spin_wkts": spin_wkts, "weather": weather_note,
+            "recent_matches_count": len(recent_matches_list),
+            "team_comparison_rows": len(team_comp_list),
         }
     }
-
 
 def parse_source_bundle(crex: dict, icc: dict) -> dict:
     extracted = _crex_state_bundle(crex) if crex.get("ok") else {}
@@ -1662,7 +1881,8 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             pb_box = draw.textbbox((0, 0), pct_b, font=_font(sc(19), True))
             draw.text((bar_x2 - (pb_box[2] - pb_box[0]) - sc(14), bar_y + sc(3)), pct_b, font=_font(sc(19), True), fill=(10, 18, 28))
 
-        form_boxes = [
+        comp_lines = [x.strip() for x in str(data.get("team_comparison") or "").splitlines() if "|" in x]
+        form_boxes = [] if comp_lines else [
             ((sc(120), sc(650), width // 2 - sc(22), sc(875)), f"{team_a.upper()}  •  LAST 5 FORM", data.get("form_a", ""), (255, 206, 68)),
             ((width // 2 + sc(22), sc(650), width - sc(120), sc(875)), f"{team_b.upper()}  •  LAST 5 FORM", data.get("form_b", ""), (88, 220, 255)),
         ]
@@ -1693,44 +1913,125 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             else:
                 draw.text((box[0] + sc(32), box[1] + sc(115)), _clean(form_str) or "Recent form not supplied", font=_font(sc(28), True), fill=(210, 220, 232))
 
-        note_txt = _clean(data.get("h2h_note") or "")
-        if note_txt:
-            _draw_glass_panel(base, (sc(120), sc(902), width - sc(120), sc(970)), radius=sc(14), fill=(10, 20, 40, 215), outline=(*gold, 150), width=max(2, sc(2)), scale=s)
+        comp_lines = [x.strip() for x in str(data.get("team_comparison") or "").splitlines() if "|" in x]
+        if comp_lines:
+            # Render sleek Team Comparison strip inside the lower panel
+            comp_box = (sc(120), sc(642), width - sc(120), sc(968))
+            _draw_glass_panel(base, comp_box, radius=sc(22), fill=(8, 16, 34, 236), outline=(*gold, 195), width=max(2, sc(2)), top_accent=(*accent, 235), scale=s)
             draw = ImageDraw.Draw(base)
-            nf = _fit_text(draw, note_txt, width - sc(300), sc(26), True, sc(18))
-            nb = draw.textbbox((0, 0), note_txt, font=nf)
-            draw.text(((width - (nb[2] - nb[0])) / 2, sc(920)), note_txt, font=nf, fill=gold)
+            hdr_f = _font(sc(24), True)
+            draw.text((sc(156), sc(658)), f"{team_a.upper()}  VS  {team_b.upper()}  •  TEAM COMPARISON", font=hdr_f, fill=gold)
+            # Show compact last-5 form badges on the top-right of the comparison header if present
+            tok_a = _parse_form_tokens(data.get("form_a", ""))
+            tok_b = _parse_form_tokens(data.get("form_b", ""))
+            if tok_a or tok_b:
+                form_summary = f"{team_a[:3].upper()}: {'-'.join(tok_a)}   |   {team_b[:3].upper()}: {'-'.join(tok_b)}"
+                fsf = _fit_text(draw, form_summary, sc(700), sc(20), True, sc(14))
+                fsb = draw.textbbox((0, 0), form_summary, font=fsf)
+                draw.text((width - sc(156) - (fsb[2] - fsb[0]), sc(661)), form_summary, font=fsf, fill=(195, 224, 245))
+
+            shown_rows = comp_lines[:5]
+            row_top = sc(704)
+            row_h = min(sc(50), (sc(952) - row_top) // max(1, len(shown_rows)))
+            col_left_x = sc(240)
+            col_mid_x = width // 2
+            col_right_x = width - sc(240)
+
+            for r_idx, row_str in enumerate(shown_rows):
+                parts = [_clean(p) for p in row_str.split("|")]
+                if len(parts) < 3:
+                    continue
+                metric_lbl, val_a, val_b = parts[0], parts[1], parts[2]
+                ry = row_top + r_idx * row_h
+                if r_idx % 2 == 0:
+                    draw.rounded_rectangle((sc(148), ry, width - sc(148), ry + row_h - sc(6)), radius=sc(10), fill=(18, 32, 62, 165))
+
+                # Numeric comparison highlight
+                na = re.search(r"[0-9]+(?:\.[0-9]+)?", val_a)
+                nb = re.search(r"[0-9]+(?:\.[0-9]+)?", val_b)
+                fa_num = float(na.group(0)) if na else None
+                fb_num = float(nb.group(0)) if nb else None
+                col_a = (255, 212, 76) if (fa_num is not None and fb_num is not None and fa_num >= fb_num) else (225, 232, 244)
+                col_b = (88, 224, 255) if (fa_num is not None and fb_num is not None and fb_num >= fa_num) else (225, 232, 244)
+
+                vf = _font(sc(28), True)
+                mf = _font(sc(23), True)
+                va_b = draw.textbbox((0, 0), val_a, font=vf)
+                vm_b = draw.textbbox((0, 0), metric_lbl.upper(), font=mf)
+                vb_b = draw.textbbox((0, 0), val_b, font=vf)
+                draw.text((col_left_x - (va_b[2] - va_b[0]) / 2, ry + sc(8)), val_a, font=vf, fill=col_a)
+                draw.text((col_mid_x - (vm_b[2] - vm_b[0]) / 2, ry + sc(10)), metric_lbl.upper(), font=mf, fill=(195, 210, 232))
+                draw.text((col_right_x - (vb_b[2] - vb_b[0]) / 2, ry + sc(8)), val_b, font=vf, fill=col_b)
+        else:
+            note_txt = _clean(data.get("h2h_note") or "")
+            if note_txt:
+                _draw_glass_panel(base, (sc(120), sc(902), width - sc(120), sc(970)), radius=sc(14), fill=(10, 20, 40, 215), outline=(*gold, 150), width=max(2, sc(2)), scale=s)
+                draw = ImageDraw.Draw(base)
+                nf = _fit_text(draw, note_txt, width - sc(300), sc(26), True, sc(18))
+                nb = draw.textbbox((0, 0), note_txt, font=nf)
+                draw.text(((width - (nb[2] - nb[0])) / 2, sc(920)), note_txt, font=nf, fill=gold)
 
     elif kind == "venue":
-        _draw_glass_panel(base, (sc(90), sc(232), width - sc(90), sc(382)), radius=sc(22), fill=(8, 26, 30, 226), outline=(*gold, 200), width=max(2, sc(2)), top_accent=(*accent, 245), scale=s)
+        # Top Venue + Weather Banner
+        _draw_glass_panel(base, (sc(90), sc(226), width - sc(90), sc(348)), radius=sc(20), fill=(8, 26, 30, 228), outline=(*gold, 200), width=max(2, sc(2)), top_accent=(*accent, 245), scale=s)
         draw = ImageDraw.Draw(base)
-        draw.text((sc(128), sc(252)), "MATCH VENUE / GROUND", font=_font(sc(22), True), fill=gold)
+        draw.text((sc(124), sc(242)), "MATCH VENUE / GROUND", font=_font(sc(20), True), fill=gold)
         ground_txt = _clean(data.get("ground") or "Venue details not supplied")
-        gf = _fit_text(draw, ground_txt, width - sc(256), sc(44), True, sc(24))
-        draw.text((sc(128), sc(294)), ground_txt, font=gf, fill=(255, 255, 255))
+        weather_txt = _clean(data.get("weather_note") or "")
+        ground_max_w = sc(1060) if weather_txt else (width - sc(256))
+        gf = _fit_text(draw, ground_txt, ground_max_w, sc(38), True, sc(22))
+        draw.text((sc(124), sc(274)), ground_txt, font=gf, fill=(255, 255, 255))
+        if weather_txt:
+            w_pill = (width - sc(640), sc(248), width - sc(122), sc(326))
+            draw.rounded_rectangle(w_pill, radius=sc(16), fill=(14, 42, 52, 245), outline=(92, 224, 255, 210), width=max(2, sc(2)))
+            draw.text((w_pill[0] + sc(18), w_pill[1] + sc(10)), "WEATHER FORECAST", font=_font(sc(15), True), fill=(92, 224, 255))
+            wf = _fit_text(draw, weather_txt, (w_pill[2] - w_pill[0]) - sc(36), sc(22), True, sc(14))
+            draw.text((w_pill[0] + sc(18), w_pill[1] + sc(36)), weather_txt, font=wf, fill=(255, 255, 255))
 
-        left_mid = (sc(90), sc(410), sc(935), sc(675))
-        right_mid = (sc(985), sc(410), width - sc(90), sc(675))
-        _draw_glass_panel(base, left_mid, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 180), width=max(2, sc(2)), scale=s)
-        _draw_glass_panel(base, right_mid, radius=sc(22), fill=(8, 26, 30, 224), outline=(92, 224, 255, 180), width=max(2, sc(2)), scale=s)
+        # Middle Left: Scoring & Venue Records
+        left_mid = (sc(90), sc(368), sc(935), sc(650))
+        right_mid = (sc(985), sc(368), width - sc(90), sc(650))
+        _draw_glass_panel(base, left_mid, radius=sc(20), fill=(8, 26, 30, 224), outline=(*gold, 185), width=max(2, sc(2)), scale=s)
+        _draw_glass_panel(base, right_mid, radius=sc(20), fill=(8, 26, 30, 224), outline=(92, 224, 255, 185), width=max(2, sc(2)), scale=s)
         draw = ImageDraw.Draw(base)
 
-        draw.text((sc(128), sc(434)), "AVERAGE 1ST INNINGS SCORE", font=_font(sc(24), True), fill=gold)
+        draw.text((sc(124), sc(388)), "VENUE SCORING & RECORDS", font=_font(sc(22), True), fill=gold)
         avg_raw = _clean(data.get("avg_score") or "—")
-        draw.text((sc(128), sc(474)), avg_raw, font=_font(sc(96), True), fill=(255, 255, 255))
+        avg_2nd_raw = _clean(data.get("avg_2nd_score") or "")
+        draw.text((sc(124), sc(424)), "AVG 1ST INNS", font=_font(sc(17), True), fill=(195, 218, 224))
+        draw.text((sc(124), sc(448)), avg_raw, font=_font(sc(74), True), fill=(255, 255, 255))
+
+        if avg_2nd_raw:
+            draw.text((sc(360), sc(424)), "AVG 2ND INNS", font=_font(sc(17), True), fill=(195, 218, 224))
+            draw.text((sc(360), sc(448)), avg_2nd_raw, font=_font(sc(74), True), fill=(92, 224, 255))
+
         avg_num_m = re.search(r"\d+", avg_raw)
         if avg_num_m:
             avg_val = int(avg_num_m.group(0))
-            fill_ratio = max(0.15, min(1.0, avg_val / 350.0))
-            draw.rounded_rectangle((sc(128), sc(606), sc(895), sc(632)), radius=sc(13), fill=(18, 44, 48, 255))
-            draw.rounded_rectangle((sc(128), sc(606), sc(128) + int(sc(767) * fill_ratio), sc(632)), radius=sc(13), fill=(252, 202, 64, 255))
             label_tag = "HIGH-SCORING" if avg_val >= 280 else ("BALANCED SURFACE" if avg_val >= 220 else "BOWLER-FRIENDLY")
-            draw.rounded_rectangle((sc(560), sc(495), sc(895), sc(545)), radius=sc(12), fill=(28, 42, 34, 255), outline=gold, width=max(2, sc(2)))
-            ltf = _fit_text(draw, label_tag, sc(310), sc(22), True, sc(16))
+            draw.rounded_rectangle((sc(605), sc(448), sc(900), sc(496)), radius=sc(12), fill=(28, 42, 34, 255), outline=gold, width=max(2, sc(2)))
+            ltf = _fit_text(draw, label_tag, sc(275), sc(20), True, sc(14))
             ltb = draw.textbbox((0, 0), label_tag, font=ltf)
-            draw.text((sc(560) + (sc(335) - (ltb[2] - ltb[0])) / 2, sc(508)), label_tag, font=ltf, fill=gold)
+            draw.text((sc(605) + (sc(295) - (ltb[2] - ltb[0])) / 2, sc(460)), label_tag, font=ltf, fill=gold)
 
-        draw.text((sc(1023), sc(434)), "TOSS & CHASE WIN TREND", font=_font(sc(24), True), fill=(92, 224, 255))
+        records_raw = _clean(data.get("venue_records") or "")
+        if records_raw:
+            rec_items = [x.strip() for x in records_raw.split("•") if x.strip()][:4]
+            for r_idx, r_txt in enumerate(rec_items):
+                rc, rr = r_idx % 2, r_idx // 2
+                rx = sc(124) + rc * sc(392)
+                ry = sc(544) + rr * sc(46)
+                draw.rounded_rectangle((rx, ry, rx + sc(376), ry + sc(38)), radius=sc(9), fill=(16, 44, 48, 235), outline=(255, 212, 110, 110), width=1)
+                rf = _fit_text(draw, r_txt, sc(352), sc(19), True, sc(13))
+                draw.text((rx + sc(12), ry + sc(8)), r_txt, font=rf, fill=(240, 248, 250))
+        elif avg_num_m:
+            avg_val = int(avg_num_m.group(0))
+            fill_ratio = max(0.15, min(1.0, avg_val / 350.0))
+            draw.rounded_rectangle((sc(124), sc(572), sc(895), sc(598)), radius=sc(13), fill=(18, 44, 48, 255))
+            draw.rounded_rectangle((sc(124), sc(572), sc(124) + int(sc(771) * fill_ratio), sc(598)), radius=sc(13), fill=(252, 202, 64, 255))
+
+        # Middle Right: Toss & Chase Trend + Pace vs Spin Wicket Split
+        draw.text((sc(1020), sc(388)), "TOSS TREND  &  PACE VS SPIN WICKETS", font=_font(sc(22), True), fill=(92, 224, 255))
         toss_raw = _clean(data.get("toss_note") or "")
         bat_m = re.search(r"bat\s*first\s*(\d+)%", toss_raw, re.I)
         bowl_m = re.search(r"bowl\s*first\s*(\d+)%", toss_raw, re.I)
@@ -1738,53 +2039,81 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             bat_p = int(bat_m.group(1)) if bat_m else 0
             bowl_p = int(bowl_m.group(1)) if bowl_m else 0
             for idx, (lbl, pct, col) in enumerate((("BAT FIRST WIN %", bat_p, (252, 202, 64)), ("BOWL FIRST / CHASE WIN %", bowl_p, (68, 218, 255)))):
-                by = sc(492 + idx * 82)
-                draw.text((sc(1023), by), lbl, font=_font(sc(21), True), fill=(224, 236, 242))
+                by = sc(426 + idx * 54)
+                draw.text((sc(1020), by), lbl, font=_font(sc(18), True), fill=(224, 236, 242))
                 pct_s = f"{pct}%"
-                pb = draw.textbbox((0, 0), pct_s, font=_font(sc(24), True))
-                draw.text((width - sc(128) - (pb[2] - pb[0]), by - sc(2)), pct_s, font=_font(sc(24), True), fill=col)
-                draw.rounded_rectangle((sc(1023), by + sc(32), width - sc(128), by + sc(56)), radius=sc(12), fill=(18, 44, 48, 255))
-                bw = max(sc(24), int((width - sc(128) - sc(1023)) * min(100, pct) / 100.0))
-                draw.rounded_rectangle((sc(1023), by + sc(32), sc(1023) + bw, by + sc(56)), radius=sc(12), fill=col)
+                pb = draw.textbbox((0, 0), pct_s, font=_font(sc(20), True))
+                draw.text((width - sc(124) - (pb[2] - pb[0]), by - sc(2)), pct_s, font=_font(sc(20), True), fill=col)
+                draw.rounded_rectangle((sc(1020), by + sc(25), width - sc(124), by + sc(43)), radius=sc(9), fill=(18, 44, 48, 255))
+                bw = max(sc(20), int((width - sc(124) - sc(1020)) * min(100, pct) / 100.0))
+                draw.rounded_rectangle((sc(1020), by + sc(25), sc(1020) + bw, by + sc(43)), radius=sc(9), fill=col)
         else:
-            tf = _fit_text(draw, toss_raw or "Toss trend not supplied", sc(760), sc(32), True, sc(20))
-            draw.text((sc(1023), sc(520)), toss_raw or "Toss trend not supplied", font=tf, fill=(255, 255, 255))
+            tf = _fit_text(draw, toss_raw or "Toss trend not supplied", sc(760), sc(24), True, sc(16))
+            draw.text((sc(1020), sc(445)), toss_raw or "Toss trend not supplied", font=tf, fill=(255, 255, 255))
 
-        left_bot = (sc(90), sc(703), sc(935), sc(965))
-        right_bot = (sc(985), sc(703), width - sc(90), sc(965))
-        _draw_glass_panel(base, left_bot, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 170), width=max(2, sc(2)), scale=s)
-        _draw_glass_panel(base, right_bot, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 170), width=max(2, sc(2)), scale=s)
-        draw = ImageDraw.Draw(base)
-
+        # Pace vs Spin split bar inside right_mid lower half
         pace_raw = _clean(data.get("pace_wkts") or "")
         spin_raw = _clean(data.get("spin_wkts") or "")
-        draw.text((sc(128), sc(728)), "PACE VS SPIN WICKET SPLIT", font=_font(sc(24), True), fill=gold)
         p_num = re.search(r"\d+", pace_raw)
         s_num = re.search(r"\d+", spin_raw)
         if p_num and s_num and (int(p_num.group(0)) + int(s_num.group(0))) > 0:
             pv, sv = int(p_num.group(0)), int(s_num.group(0))
             pr = pv / (pv + sv)
-            draw.text((sc(128), sc(774)), f"PACE: {pace_raw}", font=_font(sc(38), True), fill=(255, 206, 68))
+            draw.text((sc(1020), sc(548)), f"PACE: {pace_raw}", font=_font(sc(26), True), fill=(255, 206, 68))
             st_lbl = f"SPIN: {spin_raw}"
-            sb = draw.textbbox((0, 0), st_lbl, font=_font(sc(38), True))
-            draw.text((sc(895) - (sb[2] - sb[0]), sc(774)), st_lbl, font=_font(sc(38), True), fill=(88, 220, 255))
-            draw.rounded_rectangle((sc(128), sc(845), sc(895), sc(877)), radius=sc(16), fill=(18, 44, 48, 255))
-            sx = sc(128) + max(sc(30), min(sc(737), int(sc(767) * pr)))
-            draw.rounded_rectangle((sc(128), sc(845), sx, sc(877)), radius=sc(16), fill=(252, 202, 64, 255))
-            draw.rounded_rectangle((sx + sc(4), sc(845), sc(895), sc(877)), radius=sc(16), fill=(68, 218, 255, 255))
+            sb = draw.textbbox((0, 0), st_lbl, font=_font(sc(26), True))
+            draw.text((width - sc(124) - (sb[2] - sb[0]), sc(548)), st_lbl, font=_font(sc(26), True), fill=(88, 220, 255))
+            draw.rounded_rectangle((sc(1020), sc(588), width - sc(124), sc(616)), radius=sc(14), fill=(18, 44, 48, 255))
+            bar_span = (width - sc(124)) - sc(1020)
+            sx = sc(1020) + max(sc(30), min(bar_span - sc(30), int(bar_span * pr)))
+            draw.rounded_rectangle((sc(1020), sc(588), sx, sc(616)), radius=sc(14), fill=(252, 202, 64, 255))
+            draw.rounded_rectangle((sx + sc(4), sc(588), width - sc(124), sc(616)), radius=sc(14), fill=(68, 218, 255, 255))
         else:
             fallback_insight = "Prefer chasing captain & death-over pacers if bowling first dominates." if (bowl_m and bat_m and int(bowl_m.group(1)) > int(bat_m.group(1))) else "Balanced pace & spin attack recommended; confirm pitch strip at toss."
-            pf = _font(sc(26), False)
-            for idx, line in enumerate(_wrap_text(draw, fallback_insight, pf, sc(760), max_lines=3)):
-                draw.text((sc(128), sc(784 + idx * 42)), line, font=pf, fill=(228, 240, 242))
+            pf = _font(sc(22), False)
+            for idx, line in enumerate(_wrap_text(draw, fallback_insight, pf, sc(760), max_lines=2)):
+                draw.text((sc(1020), sc(552 + idx * 32)), line, font=pf, fill=(228, 240, 242))
 
-        draw.text((sc(1023), sc(728)), "PITCH REPORT & KEY INSIGHT", font=_font(sc(24), True), fill=gold)
-        pitch_txt = _clean(data.get("pitch_note") or "")
-        if not pitch_txt:
-            pitch_txt = "Expect good batting value early; check dew factor and final pitch report at toss."
-        ptf = _font(sc(27), False)
-        for idx, line in enumerate(_wrap_text(draw, pitch_txt, ptf, sc(760), max_lines=3)):
-            draw.text((sc(1023), sc(784 + idx * 42)), line, font=ptf, fill=(255, 255, 255))
+        # Bottom Section: Recent Matches at Venue (if present) + Pitch Report
+        recent_lines = [x.strip() for x in str(data.get("recent_matches") or "").splitlines() if x.strip()][:3]
+        if recent_lines:
+            bot_panel = (sc(90), sc(672), width - sc(90), sc(968))
+            _draw_glass_panel(base, bot_panel, radius=sc(20), fill=(8, 26, 30, 228), outline=(*gold, 175), width=max(2, sc(2)), scale=s)
+            draw = ImageDraw.Draw(base)
+            draw.text((sc(124), sc(690)), "RECENT MATCHES AT THIS VENUE", font=_font(sc(22), True), fill=gold)
+            for r_idx, m_line in enumerate(recent_lines):
+                ry = sc(728) + r_idx * sc(62)
+                draw.rounded_rectangle((sc(124), ry, width - sc(124), ry + sc(52)), radius=sc(12), fill=(14, 38, 44, 235), outline=(92, 224, 255, 115), width=1)
+                parts = [p.strip() for p in m_line.split("•")]
+                score_part = parts[0] if len(parts) >= 1 else m_line
+                res_part = parts[1] if len(parts) >= 2 else ""
+                meta_part = parts[2] if len(parts) >= 3 else ""
+                sf = _fit_text(draw, score_part, sc(880), sc(25), True, sc(16))
+                draw.text((sc(146), ry + sc(12)), score_part, font=sf, fill=(255, 255, 255))
+                if res_part:
+                    rf = _fit_text(draw, res_part, sc(320), sc(22), True, sc(15))
+                    rb = draw.textbbox((0, 0), res_part, font=rf)
+                    draw.rounded_rectangle((sc(1055), ry + sc(9), sc(1085) + (rb[2] - rb[0]), ry + sc(43)), radius=sc(8), fill=(252, 202, 64, 255))
+                    draw.text((sc(1070), ry + sc(14)), res_part, font=rf, fill=(14, 22, 26))
+                if meta_part:
+                    mf = _fit_text(draw, meta_part, sc(430), sc(20), False, sc(14))
+                    mb = draw.textbbox((0, 0), meta_part, font=mf)
+                    draw.text((width - sc(146) - (mb[2] - mb[0]), ry + sc(15)), meta_part, font=mf, fill=(180, 222, 234))
+            pitch_txt = _clean(data.get("pitch_note") or "")
+            if pitch_txt:
+                pf = _fit_text(draw, "INSIGHT: " + pitch_txt, width - sc(260), sc(21), True, sc(14))
+                draw.text((sc(124), sc(924)), "INSIGHT: " + pitch_txt, font=pf, fill=(255, 218, 120))
+        else:
+            bot_panel = (sc(90), sc(672), width - sc(90), sc(965))
+            _draw_glass_panel(base, bot_panel, radius=sc(20), fill=(8, 26, 30, 224), outline=(*gold, 170), width=max(2, sc(2)), scale=s)
+            draw = ImageDraw.Draw(base)
+            draw.text((sc(124), sc(698)), "PITCH REPORT & KEY INSIGHT", font=_font(sc(24), True), fill=gold)
+            pitch_txt = _clean(data.get("pitch_note") or "")
+            if not pitch_txt:
+                pitch_txt = "Expect good batting value early; check dew factor and final pitch report at toss."
+            ptf = _font(sc(28), False)
+            for idx, line in enumerate(_wrap_text(draw, pitch_txt, ptf, width - sc(260), max_lines=4)):
+                draw.text((sc(124), sc(750 + idx * 44)), line, font=ptf, fill=(255, 255, 255))
 
     elif kind == "dream11":
         players = data.get("dream11_players", [])
@@ -1796,7 +2125,8 @@ def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, po
             players = ["Use 'Auto-fill balanced Dream11 XI' in Section 6 to populate 11 picks"]
 
         role_colors = {
-            "WK": (68, 218, 255),            "BAT": (255, 208, 68),
+            "WK": (68, 218, 255),
+            "BAT": (255, 208, 68),
             "AR": (255, 152, 62),
             "BOWL": (188, 136, 255),
         }
@@ -1921,22 +2251,85 @@ def clean_preet_hindi_script(text: str) -> str:
     return s
 
 
+GITHUB_PIPER_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+GITHUB_PIPER_ONNX_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx")
+GITHUB_PIPER_JSON_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx.json")
+
+
+def _ensure_remote_piper_file(env_url_key: str, target_filename: str) -> str:
+    """If an optional URL env var (e.g. GitHub Release URL) is set, download and cache the file once."""
+    url = os.environ.get(env_url_key, "").strip()
+    if not url:
+        return ""
+    for candidate_dir in (GITHUB_PIPER_MODEL_DIR, os.path.join(tempfile.gettempdir(), "preet_piper_model")):
+        try:
+            os.makedirs(candidate_dir, exist_ok=True)
+            dest = os.path.join(candidate_dir, target_filename)
+            if os.path.isfile(dest) and os.path.getsize(dest) > 1024:
+                return dest
+            resp = requests.get(url, headers=HEADERS, timeout=90, stream=True)
+            resp.raise_for_status()
+            tmp_dest = dest + ".part"
+            with open(tmp_dest, "wb") as out_f:
+                for chunk in resp.iter_content(chunk_size=1024 * 256):
+                    if chunk:
+                        out_f.write(chunk)
+            os.replace(tmp_dest, dest)
+            return dest
+        except Exception:
+            continue
+    return ""
+
+
 def _find_local_piper_model() -> tuple[str, str]:
-    """Locate preet_hindi.onnx and its .json config in the repo or models/ folder."""
+    """Locate saved preet_hindi.onnx and preet_hindi.onnx.json inside the GitHub repo (models/) or env paths."""
+    env_onnx = os.environ.get("PREET_TTS_ONNX_PATH", "").strip()
+    env_json = os.environ.get("PREET_TTS_JSON_PATH", "").strip()
+    if env_onnx and os.path.isfile(env_onnx):
+        cfg = env_json if (env_json and os.path.isfile(env_json)) else (
+            env_onnx + ".json" if os.path.isfile(env_onnx + ".json") else (GITHUB_PIPER_JSON_PATH if os.path.isfile(GITHUB_PIPER_JSON_PATH) else "")
+        )
+        return env_onnx, cfg
+
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    search_dirs = [base_dir, os.path.join(base_dir, "models"), os.getcwd(), os.path.join(os.getcwd(), "models")]
+    search_dirs = [
+        GITHUB_PIPER_MODEL_DIR,
+        os.path.join(os.getcwd(), "models"),
+        base_dir,
+        os.getcwd(),
+        os.path.join(tempfile.gettempdir(), "preet_piper_model"),
+    ]
+    found_onnx = ""
+    found_cfg = ""
     for d in search_dirs:
         if not os.path.isdir(d):
             continue
-        for fname in ("preet_hindi.onnx", "preet_hindi_voxsherpa.onnx"):
-            onnx_path = os.path.join(d, fname)
-            if os.path.isfile(onnx_path):
-                for cfg_name in (fname + ".json", "preet_hindi.onnx.json", "config.json"):
-                    cfg_path = os.path.join(d, cfg_name)
-                    if os.path.isfile(cfg_path):
-                        return onnx_path, cfg_path
-                return onnx_path, ""
-    return "", ""
+        if not found_onnx:
+            for fname in ("preet_hindi.onnx", "preet_hindi_voxsherpa.onnx"):
+                p = os.path.join(d, fname)
+                if os.path.isfile(p):
+                    found_onnx = p
+                    break
+            if not found_onnx:
+                for fname in sorted(os.listdir(d)):
+                    if fname.lower().endswith(".onnx"):
+                        found_onnx = os.path.join(d, fname)
+                        break
+        if not found_cfg:
+            for cfg_name in ("preet_hindi.onnx.json", "preet_hindi_voxsherpa.onnx.json", "config.json"):
+                p = os.path.join(d, cfg_name)
+                if os.path.isfile(p):
+                    found_cfg = p
+                    break
+            if not found_cfg and found_onnx and os.path.isfile(found_onnx + ".json"):
+                found_cfg = found_onnx + ".json"
+
+    if not found_onnx:
+        found_onnx = _ensure_remote_piper_file("PREET_TTS_ONNX_URL", "preet_hindi.onnx")
+    if not found_cfg:
+        found_cfg = _ensure_remote_piper_file("PREET_TTS_JSON_URL", "preet_hindi.onnx.json")
+
+    return found_onnx, found_cfg
 
 
 def synthesize_preet_voice(
@@ -1964,8 +2357,8 @@ def synthesize_preet_voice(
             config_path = config_path or local_cfg
         if not onnx_path or not os.path.isfile(onnx_path):
             return None, "", (
-                "preet_hindi.onnx not found. Upload preet_hindi.onnx + preet_hindi.onnx.json in the "
-                "Voice Settings box above (or switch to Edge-TTS Hindi Neural)."
+                "models/preet_hindi.onnx not found in the GitHub repo. Add models/preet_hindi.onnx to your repo "
+                "(or set PREET_TTS_ONNX_URL in Render Environment Variables), or switch to Edge-TTS Hindi Neural."
             )
         try:
             from piper.voice import PiperVoice
@@ -2070,14 +2463,17 @@ def _build_default_slide_scripts(data: dict) -> dict[str, str]:
             + f"{team_b} के पास मैच पलटने वाले ऑलराउंडर और गेंदबाज मौजूद हैं जो मुकाबला रोमांचक बना सकते हैं।"
         ),
         "h2h": (
-            f"हेड टू हेड और हालिया फॉर्म की बात करें, "
+            f"हेड टू हेड और टीम कम्पैरिजन की बात करें, "
             + (f"तो पिछले मुकाबलों में स्कोर {h2h_score} रहा है। " if h2h_score else "तो दोनों टीमों के बीच हमेशा कांटे की टक्कर देखने को मिली है। ")
-            + f"दोनों टीमों के आखिरी पांच मैचों का फॉर्म बताता है कि शुरुआत के ओवर इस मैच की दिशा तय करेंगे।"
+            + (f"टीम कम्पैरिजन के आंकड़े साफ दिखाते हैं कि दोनों टीमों के जीत प्रतिशत और औसत स्कोर में कड़ा मुकाबला है। " if _clean(data.get("team_comparison") or "") else "")
+            + f"दोनों टीमों का हालिया फॉर्म बताता है कि शुरुआत के ओवर इस मैच की दिशा तय करेंगे।"
         ),
         "venue": (
             f"अब बात करते हैं पिच रिपोर्ट और वेन्यू स्टैट्स की। यह मैच {ground} में खेला जाएगा। "
-            + (f"यहां पहली पारी का औसत स्कोर करीब {avg_score} रन है। " if avg_score else "")
+            + (f"यहां पहली पारी का औसत स्कोर करीब {avg_score} रन है" + (f" और दूसरी पारी का औसत {data.get('avg_2nd_score')} रन है। " if _clean(data.get("avg_2nd_score") or "") else "। ") if avg_score else "")
+            + (f"तेज और स्पिन गेंदबाजी के आंकड़े देखें तो पेसर्स ने {data.get('pace_wkts')} और स्पिनर्स ने {data.get('spin_wkts')} झटके हैं। " if (_clean(data.get("pace_wkts") or "") and _clean(data.get("spin_wkts") or "")) else "")
             + (f"टॉस ट्रेंड देखें तो {toss_note}। " if toss_note else "")
+            + (f"मौसम की बात करें तो {data.get('weather_note')} रहने की उम्मीद है। " if _clean(data.get("weather_note") or "") else "")
             + "टॉस जीतने वाली टीम पिच और ओस को ध्यान में रखकर बड़ा फैसला ले सकती है।"
         ),
         "dream11": (
@@ -2197,9 +2593,30 @@ def show_match_preview_module():
         c1, c2 = st.columns(2)
         crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
         icc_url = c2.text_input("Cricbuzz squads URL (player names + portraits)", placeholder="https://www.cricbuzz.com/cricket-match-squads/...")
+        crex_pasted_html = st.text_area(
+            "Paste CREX HTML code or copied page text (optional — extracts Venue Stats, Pace/Spin, Recent Matches & Team Comparison)",
+            height=110,
+            placeholder="Paste CREX page HTML or copied text (Venue Stats, Pace/Spin wickets, Recent Matches, Team Comparison)...",
+            key="mp_crex_pasted_html",
+        )
         if st.button("Fetch match sources", type="primary", use_container_width=True):
             with st.spinner("Fetching match pages..."):
                 crex = fetch_match_source(crex_url) if crex_url.strip() else {"ok": False, "error": "CREX URL not entered"}
+                if crex_pasted_html.strip():
+                    pasted_blob = crex_pasted_html.strip()
+                    if crex.get("ok"):
+                        crex["html"] = (crex.get("html") or "") + "\n" + pasted_blob
+                        crex["text"] = (crex.get("text") or "") + "\n" + pasted_blob
+                        crex["title"] = (crex.get("title") or "CREX URL") + " + Pasted CREX HTML"
+                    else:
+                        crex = {
+                            "ok": True,
+                            "url": crex_url.strip() or "https://crex.com/pasted",
+                            "title": "Pasted CREX HTML / Stats",
+                            "html": pasted_blob,
+                            "text": pasted_blob,
+                            "crex_state": _json_from_crex_html(pasted_blob) if "<" in pasted_blob else {},
+                        }
                 icc = fetch_match_source(icc_url, source_type="cricbuzz") if icc_url.strip() else {"ok": False, "error": "Cricbuzz squads URL not entered"}
                 bundle = parse_source_bundle(crex, icc)
                 st.session_state["mp_crex"] = crex
@@ -2216,9 +2633,12 @@ def show_match_preview_module():
                 for field, target in (("h2h_score","mp_h2h_score"),("h2h_label","mp_h2h_label"),
                                       ("h2h_note","mp_h2h_note"),("form_a","mp_form_a"),
                                       ("form_b","mp_form_b"),("ground","mp_ground"),
-                                      ("avg_score","mp_avg_score"),("pace_wkts","mp_pace_wkts"),
-                                      ("spin_wkts","mp_spin_wkts"),("toss_note","mp_toss_note"),("pitch_note","mp_pitch_note"),("competition","mp_competition"),
-                                      ("date_venue","mp_date_venue")):
+                                      ("avg_score","mp_avg_score"),("avg_2nd_score","mp_avg_2nd_score"),
+                                      ("pace_wkts","mp_pace_wkts"),("spin_wkts","mp_spin_wkts"),
+                                      ("toss_note","mp_toss_note"),("pitch_note","mp_pitch_note"),
+                                      ("weather_note","mp_weather_note"),("venue_records","mp_venue_records"),
+                                      ("recent_matches","mp_recent_matches"),("team_comparison","mp_team_comparison"),
+                                      ("competition","mp_competition"),("date_venue","mp_date_venue")):
                     if bundle.get(field) not in (None, ""):
                         st.session_state[target] = str(bundle[field])
         for key, label in (("mp_crex", "CREX"), ("mp_icc", "CRICBUZZ")):
@@ -2280,15 +2700,31 @@ def show_match_preview_module():
         form_b = x3.text_input(f"{team_b} recent form", value=st.session_state.get("mp_form_b", ""), placeholder="W, L, W, L, W")
         h2h_label = st.text_input("H2H sample label", value=st.session_state.get("mp_h2h_label", "LAST 10 MATCHES"))
         h2h_note = st.text_input("Additional H2H note", value=st.session_state.get("mp_h2h_note", ""))
-    with st.expander("5. Pitch report & venue stats", expanded=True):
+        team_comparison = st.text_area(
+            "Team comparison (Metric | Team A | Team B — auto-filled from CREX)",
+            value=st.session_state.get("mp_team_comparison", ""),
+            height=125,
+            placeholder="Matches Played | 10 | 10\nWin % | 60% | 40%\nAvg Score | 283 | 270\nHighest Score | 406 | 430\nLowest Score | 89 | 114",
+        )
+    with st.expander("5. Pitch report, venue stats & recent matches", expanded=True):
         v1, v2, v3 = st.columns(3)
         ground = v1.text_input("Ground", value=st.session_state.get("mp_ground", ""))
         avg_score = v2.text_input("Average 1st innings", value=st.session_state.get("mp_avg_score", ""))
-        toss_note = v3.text_input("Toss / chase trend", value=st.session_state.get("mp_toss_note", ""))
+        avg_2nd_score = v3.text_input("Average 2nd innings", value=st.session_state.get("mp_avg_2nd_score", ""))
         v4, v5, v6 = st.columns(3)
-        pace_wkts = v4.text_input("CREX bowling split (f)", value=st.session_state.get("mp_pace_wkts", ""))
-        spin_wkts = v5.text_input("CREX bowling split (s)", value=st.session_state.get("mp_spin_wkts", ""))
-        pitch_note = v6.text_input("Pitch report", value=st.session_state.get("mp_pitch_note", ""))
+        toss_note = v4.text_input("Toss / chase trend", value=st.session_state.get("mp_toss_note", ""))
+        pace_wkts = v5.text_input("Pace wickets (CREX)", value=st.session_state.get("mp_pace_wkts", ""), placeholder="70 Wkt (67%)")
+        spin_wkts = v6.text_input("Spin wickets (CREX)", value=st.session_state.get("mp_spin_wkts", ""), placeholder="35 Wkt (33%)")
+        v7, v8 = st.columns(2)
+        weather_note = v7.text_input("Weather forecast", value=st.session_state.get("mp_weather_note", ""), placeholder="26.8°C • Hazy sunshine • 72% Humidity • 0% Rain")
+        venue_records = v8.text_input("Venue records (Highest / Lowest / Chased / Defended)", value=st.session_state.get("mp_venue_records", ""))
+        pitch_note = st.text_input("Pitch report / insight", value=st.session_state.get("mp_pitch_note", ""))
+        recent_matches = st.text_area(
+            "Recent matches at venue (one per line — auto-filled from CREX)",
+            value=st.session_state.get("mp_recent_matches", ""),
+            height=105,
+            placeholder="IND 271/1 (39.5) vs SA 270 (47.5) • IND Won • 3rd ODI, SA vs IND 2025",
+        )
     st.session_state.setdefault("mp_dream11_edit", "")
     with st.expander("6. Dream11 prediction", expanded=True):
         if st.button("⚡ Auto-fill balanced Dream11 XI from fetched squads", use_container_width=True):
@@ -2340,8 +2776,10 @@ def show_match_preview_module():
         "include_portraits": include_portraits,
         "h2h_score": h2h_score,
         "form_a": form_a, "form_b": form_b, "h2h_label": h2h_label, "h2h_note": h2h_note,
-        "ground": ground, "avg_score": avg_score, "toss_note": toss_note,
+        "team_comparison": team_comparison,
+        "ground": ground, "avg_score": avg_score, "avg_2nd_score": avg_2nd_score, "toss_note": toss_note,
         "pace_wkts": pace_wkts, "spin_wkts": spin_wkts, "pitch_note": pitch_note,
+        "weather_note": weather_note, "venue_records": venue_records, "recent_matches": recent_matches,
         "dream11_players": dream11_players, "prediction_note": prediction_note,
         "broadcast_footer": broadcast_footer,
         "source_flag": f"CREX + CRICBUZZ HTML FETCHED: {bundle.get('sources_ok',0)}/2  |  VERIFY XI / VENUE DATA BEFORE PUBLISHING",
@@ -2395,7 +2833,7 @@ def show_match_preview_module():
                     "Edge-TTS Hindi Neural (hi-IN-MadhurNeural)",
                     "Edge-TTS Hindi Female (hi-IN-SwaraNeural)",
                 ],
-                index=0 if (local_onnx or st.session_state.get("mp_piper_onnx_path")) else 1,
+                index=0 if local_onnx else 1,
                 key="mp_tts_engine",
             )
             tts_speed = v2.slider("Voice speed (Preet default 0.94x)", 0.75, 1.25, 0.94, 0.02, key="mp_tts_speed")
@@ -2408,27 +2846,20 @@ def show_match_preview_module():
             vid_size = (3840, 2160) if vid_res_label.startswith("4K") else (1920, 1080)
 
             if tts_mode_label.startswith("Preet Hindi Piper"):
-                if local_onnx:
-                    st.success(f"Custom Preet voice model detected: `{os.path.basename(local_onnx)}`")
+                if local_onnx and local_cfg:
+                    st.success(f"Preet Hindi voice loaded from GitHub repo: `models/{os.path.basename(local_onnx)}` + `models/{os.path.basename(local_cfg)}`")
+                elif local_onnx:
+                    st.success(f"Preet Hindi voice loaded from GitHub repo: `models/{os.path.basename(local_onnx)}`")
+                elif local_cfg:
+                    st.warning(
+                        f"Found `models/{os.path.basename(local_cfg)}` in GitHub repo, waiting for `models/preet_hindi.onnx` "
+                        "(push `models/preet_hindi.onnx` via Git or set `PREET_TTS_ONNX_URL` in Render)."
+                    )
                 else:
-                    st.info("Upload your `preet_hindi.onnx` and `preet_hindi.onnx.json` once (or commit them to `models/` in your repo).")
-                u1, u2 = st.columns(2)
-                up_onnx = u1.file_uploader("Upload preet_hindi.onnx", type=["onnx"], key="mp_up_onnx")
-                up_cfg = u2.file_uploader("Upload preet_hindi.onnx.json", type=["json"], key="mp_up_cfg")
-                if up_onnx is not None:
-                    tmp_dir = os.path.join(tempfile.gettempdir(), "preet_piper_model")
-                    os.makedirs(tmp_dir, exist_ok=True)
-                    p_onnx = os.path.join(tmp_dir, "preet_hindi.onnx")
-                    with open(p_onnx, "wb") as f:
-                        f.write(up_onnx.getvalue())
-                    st.session_state["mp_piper_onnx_path"] = p_onnx
-                if up_cfg is not None:
-                    tmp_dir = os.path.join(tempfile.gettempdir(), "preet_piper_model")
-                    os.makedirs(tmp_dir, exist_ok=True)
-                    p_cfg = os.path.join(tmp_dir, "preet_hindi.onnx.json")
-                    with open(p_cfg, "wb") as f:
-                        f.write(up_cfg.getvalue())
-                    st.session_state["mp_piper_cfg_path"] = p_cfg
+                    st.info(
+                        "Saved GitHub model path: `models/preet_hindi.onnx` + `models/preet_hindi.onnx.json` "
+                        "(or set `PREET_TTS_ONNX_URL` in Render Environment Variables)."
+                    )
 
             if st.button("📝 Auto-write Hindi/Hinglish scripts for all 6 images", use_container_width=True):
                 defaults = _build_default_slide_scripts(data)
@@ -2475,8 +2906,8 @@ def show_match_preview_module():
                             script_val,
                             engine=engine_key,
                             speed=tts_speed,
-                            onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
-                            config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                            onnx_path=local_onnx,
+                            config_path=local_cfg,
                             edge_voice=edge_voice_id,
                         )
                         if a_err:
@@ -2514,8 +2945,8 @@ def show_match_preview_module():
                                 script_val,
                                 engine=engine_key,
                                 speed=tts_speed,
-                                onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
-                                config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                                onnx_path=local_onnx,
+                                config_path=local_cfg,
                                 edge_voice=edge_voice_id,
                             )
                             if a_err:
@@ -2551,8 +2982,8 @@ def show_match_preview_module():
                     s_txt = st.session_state.get(f"mp_script_{kind}", "")
                     a_bytes, a_ext, a_err = synthesize_preet_voice(
                         s_txt, engine=engine_key, speed=tts_speed,
-                        onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
-                        config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                        onnx_path=local_onnx,
+                        config_path=local_cfg,
                         edge_voice=edge_voice_id,
                     )
                     if a_err:
@@ -2575,8 +3006,8 @@ def show_match_preview_module():
                             if s_txt.strip():
                                 a_bytes, a_ext, a_err = synthesize_preet_voice(
                                     s_txt, engine=engine_key, speed=tts_speed,
-                                    onnx_path=st.session_state.get("mp_piper_onnx_path", ""),
-                                    config_path=st.session_state.get("mp_piper_cfg_path", ""),
+                                    onnx_path=local_onnx,
+                                    config_path=local_cfg,
                                     edge_voice=edge_voice_id,
                                 )
                                 if not a_err and a_bytes:
