@@ -122,7 +122,7 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
     def marker_team(node):
         label = _clean(node.get_text(" ", strip=True)).lower()
         label = re.sub(r"[^a-z ]+", " ", label)
-        label = re.sub(r"\\s+", " ", label).strip()
+        label = re.sub(r"\s+", " ", label).strip()
         # Only accept short, explicit team labels. Never classify a large parent
         # containing both squads by whichever country name appears first.
         if label in {"ind", "india", "india squad", "ind squad"}:
@@ -160,8 +160,8 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
             continue
         label = _clean(node.get_text(" ", strip=True))
         # Some player cards put the role next to the name; strip role labels only.
-        name = re.sub(r"\\s+(?:WK[- ]?Batter|Batter|Bowler|Batting Allrounder|Bowling Allrounder)$", "", label, flags=re.I)
-        name = re.sub(r"\\s*\\([^)]*\\)\\s*$", "", name).strip()
+        name = re.sub(r"\s+(?:WK[- ]?Batter|Batter|Bowler|Batting Allrounder|Bowling Allrounder)$", "", label, flags=re.I)
+        name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
         if not name or len(name) > 55 or name.lower() in {"squad", "support staff", "players"}:
             continue
         key = (current_team, name.casefold())
