@@ -124,10 +124,10 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
         # Only exact short section labels count. Searching inside arbitrary DIV
         # text caused every player card under a broad Sri Lanka container to be
         # labelled Sri Lanka. Remove counters and common heading suffixes first.
-        label = re.sub(r"\\s*\\(\\d+\\)\\s*$", "", raw)
-        label = re.sub(r"\\s+(?:squad|players|team)\\s*$", "", label)
+        label = re.sub(r"\s*\(\d+\)\s*$", "", raw)
+        label = re.sub(r"\s+(?:squad|players|team)\s*$", "", label)
         label = re.sub(r"[^a-z ]+", " ", label)
-        label = re.sub(r"\\s+", " ", label).strip()
+        label = re.sub(r"\s+", " ", label).strip()
         if label in {"ind", "india"}:
             return "India"
         if label in {"sl", "sri lanka"}:
