@@ -138,8 +138,11 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
             markers.append((len(str(node).split(">", 1)[0]), team))
     # Prefer semantic squad headings and their document positions.
     marker_nodes = []
-    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5"]):
-        team = team_label(_clean(node.get_text(" ", strip=True)))
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "div", "section", "span"]):
+        label = _clean(node.get_text(" ", strip=True))
+        if not label or len(label) > 90:
+            continue
+        team = team_label(label)
         if team:
             marker_nodes.append((node, team))
 
