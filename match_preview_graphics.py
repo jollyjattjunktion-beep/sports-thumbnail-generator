@@ -62,7 +62,7 @@ def _walk_dicts(value):
 def fetch_match_source(url: str, source_type: str = "crex") -> dict:
     """Fetch a public source HTML page without discarding its embedded application state."""
     url = url.strip()
-    allowed = ("crex.com",) if source_type == "crex" else ("icc-cricket.com",)
+    allowed = ("crex.com",) if source_type == "crex" else (("icc-cricket.com",) if source_type == "icc" else ("cricbuzz.com",))
     if not _valid_source_url(url, allowed):
         return {"ok": False, "url": url, "error": f"Enter a valid {source_type.upper()} match URL."}
     try:
@@ -77,8 +77,10 @@ def fetch_match_source(url: str, source_type: str = "crex") -> dict:
                   "html": html[:2_000_000]}
         if source_type == "crex":
             result["crex_state"] = _json_from_crex_html(html)
-        else:
+        elif source_type == "icc":
             result["icc_players"] = parse_icc_players(html)
+        elif source_type == "cricbuzz":
+            result["cricbuzz_squads"] = parse_cricbuzz_squads(html, response.url)
         return result
     except requests.HTTPError as exc:
         return {"ok": False, "url": url, "error": f"Source returned HTTP {exc.response.status_code}."}
@@ -108,6 +110,92 @@ def parse_icc_players(html: str) -> dict:
     return {"players": players, "text": text[:30000],
             "has_lineup": bool(players), "note": "" if players else
             "ICC HTML contains a client-rendered match widget placeholder, not the scorecard XI. The page URL alone did not expose player rows or portraits in its static HTML."}
+
+
+def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
+    """Extract squad names and portraits from Cricbuzz squad-page HTML."""
+    from urllib.parse import urljoin
+
+    soup = BeautifulSoup(html, "html.parser")
+    players = []
+    seen = set()
+    current_team = ""
+
+    def image_for(anchor):
+        node = anchor
+        for _ in range(5):
+            if node is None:
+                break
+            img = node.find("img") if hasattr(node, "find") else None
+            if img:
+                src = (img.get("src") or img.get("data-src") or
+                       img.get("data-lazy-src") or img.get("data-original") or "")
+                if src:
+                    return urljoin(page_url, src)
+            node = node.parent
+        return ""
+
+    # Walk headings and profile links in document order so squad membership follows
+    # Cricbuzz's IND then SL sections rather than guessing from player nationality.
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "a"]):
+        label = _clean(node.get_text(" ", strip=True))
+        upper = label.upper().strip()
+        if upper in {"IND", "INDIA"}:
+            current_team = "India"
+            continue
+        if upper in {"SL", "SRI LANKA"}:
+            current_team = "Sri Lanka"
+            continue
+        href = node.get("href", "") if node.name == "a" else ""
+        if "/profiles/" not in href or not label or len(label) > 55:
+            continue
+        name = re.sub(r"\\s*\\([^)]*\\)\\s*$", "", label).strip()
+        if not name or name.lower() in {"squad", "support staff"}:
+            continue
+        key = (current_team, name.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        players.append({
+            "name": name,
+            "team": current_team or "Unassigned",
+            "image": image_for(node),
+            "profile_url": urljoin(page_url, href),
+            "status": "Cricbuzz squad page"
+        })
+
+    # Some Cricbuzz page versions place the player name in image alt/title but omit
+    # a profile anchor around the portrait. Include only identifiable player images.
+    for img in soup.find_all("img"):
+        name = _clean(img.get("alt") or img.get("title") or "")
+        if not name or name.lower() in {"india", "sri lanka", "cricbuzz"}:
+            continue
+        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
+        if not src:
+            continue
+        if not any(token in src.lower() for token in ("/i1/c", "player", "profile")):
+            continue
+        if any(p["name"].lower() == name.lower() for p in players):
+            for p in players:
+                if p["name"].lower() == name.lower() and not p["image"]:
+                    p["image"] = urljoin(page_url, src)
+            continue
+        # Do not assign a team from an image alone.
+        players.append({"name": name, "team": "Unassigned",
+                        "image": urljoin(page_url, src), "profile_url": "",
+                        "status": "Cricbuzz image alt text"})
+
+    india = [p for p in players if p["team"] == "India"]
+    sri_lanka = [p for p in players if p["team"] == "Sri Lanka"]
+    text = _clean(soup.get_text(" ", strip=True))
+    return {
+        "players": players,
+        "india": india,
+        "sri_lanka": sri_lanka,
+        "has_squads": bool(india or sri_lanka),
+        "note": "" if india or sri_lanka else
+            "Cricbuzz HTML did not expose player profile links or portraits. The page may be blocking server-side requests or rendering squads client-side."
+    }
 
 
 def _crex_state_bundle(crex: dict) -> dict:
@@ -261,8 +349,21 @@ def parse_source_bundle(crex: dict, icc: dict) -> dict:
             extracted[key] = value
     icc_data = icc.get("icc_players") or {}
     icc_players = icc_data.get("players") or []
+    cb_data = icc.get("cricbuzz_squads") or {}
+    india_players = cb_data.get("india") or []
+    sl_players = cb_data.get("sri_lanka") or []
+    if cb_data.get("has_squads"):
+        if not extracted.get("team_a") or extracted.get("team_a") == "TEAM A":
+            extracted["team_a"] = "India"
+        if not extracted.get("team_b") or extracted.get("team_b") == "TEAM B":
+            extracted["team_b"] = "Sri Lanka"
+        extracted["players_a"] = [p["name"] for p in india_players]
+        extracted["players_b"] = [p["name"] for p in sl_players]
     return {
         **extracted,
+        "cricbuzz_players": cb_data.get("players", []),
+        "cricbuzz_lineup_available": bool(cb_data.get("has_squads")),
+        "cricbuzz_note": cb_data.get("note", ""),
         "icc_players": icc_players,
         "icc_lineup_available": bool(icc_data.get("has_lineup")),
         "icc_note": icc_data.get("note", ""),
@@ -382,11 +483,11 @@ def show_match_preview_module():
     with st.expander("1. Match data sources", expanded=True):
         c1, c2 = st.columns(2)
         crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
-        icc_url = c2.text_input("ICC match scorecard URL", placeholder="https://www.icc-cricket.com/matches/...#scorecard")
+        icc_url = c2.text_input("Cricbuzz squads URL (player names + portraits)", placeholder="https://www.cricbuzz.com/cricket-match-squads/...")
         if st.button("Fetch match sources", type="primary", use_container_width=True):
             with st.spinner("Fetching match pages..."):
                 crex = fetch_match_source(crex_url) if crex_url.strip() else {"ok": False, "error": "CREX URL not entered"}
-                icc = fetch_match_source(icc_url, source_type="icc") if icc_url.strip() else {"ok": False, "error": "ICC scorecard URL not entered"}
+                icc = fetch_match_source(icc_url, source_type="cricbuzz") if icc_url.strip() else {"ok": False, "error": "Cricbuzz squads URL not entered"}
                 bundle = parse_source_bundle(crex, icc)
                 st.session_state["mp_crex"] = crex
                 st.session_state["mp_icc"] = icc
@@ -403,7 +504,7 @@ def show_match_preview_module():
                                       ("date_venue","mp_date_venue")):
                     if bundle.get(field) not in (None, ""):
                         st.session_state[target] = str(bundle[field])
-        for key, label in (("mp_crex", "CREX"), ("mp_icc", "ICC")):
+        for key, label in (("mp_crex", "CREX"), ("mp_icc", "CRICBUZZ")):
             result = st.session_state.get(key)
             if result:
                 (st.success if result.get("ok") else st.warning)(f"{label}: " + (result.get("title") or "Page fetched") if result.get("ok") else f"{label}: {result.get('error')}")
@@ -441,6 +542,17 @@ def show_match_preview_module():
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
         prediction_note = st.text_input("Selection / captaincy note", value="")
     bundle_text = bundle.get("raw_excerpt", "")
+    if bundle.get("cricbuzz_lineup_available"):
+        st.success(f"Cricbuzz squad players detected: {len(bundle.get('cricbuzz_players', []))}")
+        portrait_cols = st.columns(5)
+        for idx, player in enumerate(bundle.get("cricbuzz_players", [])):
+            with portrait_cols[idx % 5]:
+                if player.get("image"):
+                    st.image(player["image"], width=76)
+                st.caption(player.get("name", ""))
+                st.caption(player.get("team", ""))
+    elif bundle.get("cricbuzz_note"):
+        st.warning("Cricbuzz squad extraction: " + bundle["cricbuzz_note"])
     if bundle.get("icc_note"):
         st.warning("ICC XI extraction: " + bundle["icc_note"])
     if bundle.get("icc_players"):
