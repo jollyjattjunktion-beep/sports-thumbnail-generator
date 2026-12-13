@@ -2283,7 +2283,7 @@ def _ensure_remote_piper_file(env_url_key: str, target_filename: str, default_ur
     return ""
 
 
-def _find_local_piper_model() -> tuple[str, str]:
+def _find_local_piper_model(allow_download: bool = False) -> tuple[str, str]:
     """Locate saved preet_hindi.onnx and preet_hindi.onnx.json inside the GitHub repo (models/) or env paths."""
     env_onnx = os.environ.get("PREET_TTS_ONNX_PATH", "").strip()
     env_json = os.environ.get("PREET_TTS_JSON_PATH", "").strip()
@@ -2326,20 +2326,37 @@ def _find_local_piper_model() -> tuple[str, str]:
             if not found_cfg and found_onnx and os.path.isfile(found_onnx + ".json"):
                 found_cfg = found_onnx + ".json"
 
-    if not found_onnx:
-        found_onnx = _ensure_remote_piper_file("PREET_TTS_ONNX_URL", "preet_hindi.onnx", default_url=DEFAULT_PREET_ONNX_URL)
-    if not found_cfg:
-        found_cfg = _ensure_remote_piper_file("PREET_TTS_JSON_URL", "preet_hindi.onnx.json")
+    if allow_download:
+        if not found_onnx:
+            found_onnx = _ensure_remote_piper_file("PREET_TTS_ONNX_URL", "preet_hindi.onnx", default_url=DEFAULT_PREET_ONNX_URL)
+        if not found_cfg:
+            found_cfg = _ensure_remote_piper_file("PREET_TTS_JSON_URL", "preet_hindi.onnx.json")
 
     return found_onnx, found_cfg
 
 
 @st.cache_resource(show_spinner=False)
 def _load_cached_piper_voice(onnx_path: str, config_path: str = ""):
-    """Load Piper ONNX model once per server process to stay inside Render 512MB RAM."""
+    """Load Piper ONNX model once with low-RAM ONNX Runtime options for Render 512MB containers."""
+    import onnxruntime as ort
     from piper.voice import PiperVoice
+
     gc.collect()
-    return PiperVoice.load(onnx_path, config_path=config_path or None)
+    orig_session = ort.InferenceSession
+
+    def _low_mem_session(path_or_bytes, sess_options=None, providers=None, **kwargs):
+        opts = sess_options or ort.SessionOptions()
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        return orig_session(path_or_bytes, sess_options=opts, providers=providers or ["CPUExecutionProvider"], **kwargs)
+
+    ort.InferenceSession = _low_mem_session
+    try:
+        return PiperVoice.load(onnx_path, config_path=config_path or None)
+    finally:
+        ort.InferenceSession = orig_session
 
 
 def synthesize_preet_voice(
@@ -2362,7 +2379,7 @@ def synthesize_preet_voice(
     # 1. Custom Preet Hindi Piper (.onnx) voice (matching PreetHindiTTS settings: speed 0.94x => length_scale ~1.06)
     if engine == "preet_piper":
         if not onnx_path or not os.path.isfile(onnx_path):
-            local_onnx, local_cfg = _find_local_piper_model()
+            local_onnx, local_cfg = _find_local_piper_model(allow_download=True)
             onnx_path = onnx_path or local_onnx
             config_path = config_path or local_cfg
         if not onnx_path or not os.path.isfile(onnx_path):
@@ -2862,7 +2879,7 @@ def show_match_preview_module():
                     "Edge-TTS Hindi Neural (hi-IN-MadhurNeural)",
                     "Edge-TTS Hindi Female (hi-IN-SwaraNeural)",
                 ],
-                index=0 if local_onnx else 1,
+                index=0 if (local_onnx or DEFAULT_PREET_ONNX_URL) else 1,
                 key="mp_tts_engine",
             )
             tts_speed = v2.slider("Voice speed (Preet default 0.94x)", 0.75, 1.25, 0.94, 0.02, key="mp_tts_speed")
@@ -2880,9 +2897,9 @@ def show_match_preview_module():
                 elif local_onnx:
                     st.success(f"Preet Hindi voice loaded from GitHub repo: `models/{os.path.basename(local_onnx)}`")
                 elif local_cfg:
-                    st.warning(
-                        f"Found `models/{os.path.basename(local_cfg)}` in GitHub repo, waiting for `models/preet_hindi.onnx` "
-                        "(push `models/preet_hindi.onnx` via Git or set `PREET_TTS_ONNX_URL` in Render)."
+                    st.success(
+                        f"Preet Hindi voice ready: `models/{os.path.basename(local_cfg)}` + saved model URL "
+                        f"(`{os.environ.get('PREET_TTS_ONNX_URL') or DEFAULT_PREET_ONNX_URL}` — auto-downloads once when you click Convert Script to Audio)."
                     )
                 else:
                     st.info(
