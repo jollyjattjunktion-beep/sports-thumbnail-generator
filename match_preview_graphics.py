@@ -27,71 +27,157 @@ def _clean(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
-def _valid_source_url(url: str) -> bool:
+def _valid_source_url(url: str, allowed_hosts=("crex.com", "icc-cricket.com")) -> bool:
     try:
         p = urlparse(url.strip())
         host = (p.hostname or "").lower()
-        return p.scheme in ("http", "https") and (host == "crex.com" or host.endswith(".crex.com") or host == "cricbuzz.com" or host.endswith(".cricbuzz.com"))
+        return p.scheme in ("http", "https") and any(host == h or host.endswith("." + h) for h in allowed_hosts)
     except Exception:
         return False
 
 
-def fetch_match_source(url: str) -> dict:
-    """Fetch a public CREX/Cricbuzz page and return text plus source diagnostics."""
+def _json_from_crex_html(html: str) -> dict:
+    """CREX Angular SSR state is stored in #app-root-state with &q; escaped quotes."""
+    soup = BeautifulSoup(html, "html.parser")
+    node = soup.find("script", id="app-root-state", type="application/json")
+    if not node:
+        return {}
+    raw = (node.string or node.get_text() or "").replace("&q;", '"').replace("&a;", "&")
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+
+
+def _walk_dicts(value):
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def fetch_match_source(url: str, source_type: str = "crex") -> dict:
+    """Fetch a public source HTML page without discarding its embedded application state."""
     url = url.strip()
-    if not _valid_source_url(url):
-        return {"ok": False, "url": url, "error": "Only public CREX or Cricbuzz URLs are accepted."}
+    allowed = ("crex.com",) if source_type == "crex" else ("icc-cricket.com",)
+    if not _valid_source_url(url, allowed):
+        return {"ok": False, "url": url, "error": f"Enter a valid {source_type.upper()} match URL."}
     try:
         response = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
-        for node in soup(["script", "style", "noscript", "svg"]):
-            node.decompose()
+        html = response.text
+        soup = BeautifulSoup(html, "html.parser")
         title = _clean(soup.title.get_text(" ", strip=True)) if soup.title else ""
-        text = _clean(soup.get_text(" ", strip=True))
-        if len(text) < 100:
-            return {"ok": False, "url": url, "status": response.status_code,
-                    "title": title, "error": "The page returned too little readable text. It may be JavaScript-rendered or access-blocked."}
-        return {"ok": True, "url": response.url, "status": response.status_code,
-                "title": title, "text": text[:50000], "host": urlparse(response.url).netloc}
+        visible = _clean(soup.get_text(" ", strip=True))
+        result = {"ok": True, "url": response.url, "status": response.status_code,
+                  "title": title, "text": visible[:50000], "host": urlparse(response.url).netloc,
+                  "html": html[:2_000_000]}
+        if source_type == "crex":
+            result["crex_state"] = _json_from_crex_html(html)
+        else:
+            result["icc_players"] = parse_icc_players(html)
+        return result
     except requests.HTTPError as exc:
         return {"ok": False, "url": url, "error": f"Source returned HTTP {exc.response.status_code}."}
     except requests.RequestException as exc:
         return {"ok": False, "url": url, "error": f"Could not fetch source: {exc}"}
 
 
-def extract_matchup(text: str) -> tuple[str, str]:
-    """Conservative team-name extraction from common title/match-page patterns."""
-    candidates = [text[:500]]
-    patterns = [
-        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+vs\.?\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
-        r"([A-Z][A-Za-z0-9 .&'()-]{1,35})\s+v\s+([A-Z][A-Za-z0-9 .&'()-]{1,35})",
-    ]
-    for candidate in candidates:
-        for pattern in patterns:
-            m = re.search(pattern, candidate, re.I)
-            if m:
-                a, b = (_clean(m.group(1)), _clean(m.group(2)))
-                a = re.sub(r"^(?:match|live|score|cricket)\s+", "", a, flags=re.I)
-                b = re.split(r"\s+(?:live|match|score|cricket|preview|prediction)\b", b, flags=re.I)[0].strip(" -|:")
-                if a and b and a.lower() != b.lower():
-                    return a[:36], b[:36]
-    return "TEAM A", "TEAM B"
+def parse_icc_players(html: str) -> dict:
+    """Extract only player rows actually present in ICC HTML; no squad guessing."""
+    soup = BeautifulSoup(html, "html.parser")
+    players = []
+    seen = set()
+    # ICC player cards commonly expose a player name in alt/title and a portrait URL.
+    for img in soup.find_all("img"):
+        name = _clean(img.get("alt") or img.get("title") or "")
+        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
+        if not name or not src or not any(x in src.lower() for x in ("player", "sportz", "icc-cricket")):
+            continue
+        if name.lower() in {"icc", "icc logo", "header logo"} or "logo" in name.lower():
+            continue
+        key = (name.lower(), src)
+        if key not in seen:
+            seen.add(key)
+            players.append({"name": name, "image": src, "status": "ICC page HTML"})
+    text = _clean(soup.get_text(" ", strip=True))
+    # Do not parse generic ICC navigation, labels or arbitrary names as an XI.
+    return {"players": players, "text": text[:30000],
+            "has_lineup": bool(players), "note": "" if players else
+            "ICC HTML contains a client-rendered match widget placeholder, not the scorecard XI. The page URL alone did not expose player rows or portraits in its static HTML."}
 
 
-def parse_source_bundle(crex: dict, cricbuzz: dict) -> dict:
-    texts = [x.get("text", "") for x in (crex, cricbuzz) if x.get("ok")]
-    combined = " ".join(texts)
-    title_text = " ".join(x.get("title", "") for x in (crex, cricbuzz))
-    team_a, team_b = extract_matchup(title_text + " " + combined[:500]) if combined else ("TEAM A", "TEAM B")
-    # Only parse high-confidence numeric fragments; user can correct all fields below.
+def _crex_state_bundle(crex: dict) -> dict:
+    state = crex.get("crex_state") or {}
+    meta_rows = state.get("https://stats.crickapi.com/live/getMatchMetaData") or []
+    meta = meta_rows[0] if meta_rows else {}
+    sv = state.get("https://api.goscorer.com/api/v3/getSV3") or {}
+    iv = state.get("https://api.goscorer.com/api/v3/getIV4?key=" + str((state.get("match-10MF") or {}).get("fkey", ""))) or {}
+    # Mapping endpoint carries team/player/venue/series names keyed by CREX IDs.
+    mapping = state.get("https://oc.crickapi.com/mapping/getHomeMapDatamatchinfo") or {}
+    names = {str(x.get("f_key")): x.get("n") for x in mapping.get("p", []) if isinstance(x, dict)}
+    team_map = {str(x.get("f_key")): x for x in mapping.get("t", []) if isinstance(x, dict)}
+    venue_map = {str(x.get("f_key")): x.get("n") for x in mapping.get("v", []) if isinstance(x, dict)}
+    series_map = {str(x.get("f_key")): x.get("n") for x in mapping.get("s", []) if isinstance(x, dict)}
+    pre = state.get("https://stats.crickapi.com/live/getPreLiveStats") or {}
+    match = state.get("match-10MF") or {}
+    team_a = _clean(sv.get("team1") or meta.get("team1") or (match.get("team1") or {}).get("name"))
+    team_b = _clean(sv.get("team2") or meta.get("team2") or (match.get("team2") or {}).get("name"))
+    team1_key, team2_key = str(sv.get("t1f") or "P"), str(sv.get("t2f") or "W")
+    h2h_rows = (pre.get("tcd") or {}).get("t") or []
+    h2h = {str(x.get("tf")): x for x in h2h_rows if isinstance(x, dict)}
+    a_h2h, b_h2h = h2h.get(team1_key, {}), h2h.get(team2_key, {})
+    venue_key = str(match.get("vf") or (iv.get("v") or ""))
+    venue_name = _clean(meta.get("v") or match.get("v") or venue_map.get(venue_key, ""))
+    series_name = _clean(series_map.get(str(match.get("sf") or sv.get("sf") or ""), ""))
+    player_rows = []
+    for key, player_name in names.items():
+        # Team membership can be inferred only when player key occurs in the CREX
+        # match player-comparison string; that list is a squad pool, not a confirmed XI.
+        player_rows.append({"name": player_name, "crex_id": key, "image": "",
+                            "team": "", "status": "CREX squad pool; XI not confirmed"})
+    recent_form = _clean(iv.get("tf") or "")
+    venue_stats = {
+        "venue": venue_name,
+        "venue_sample": (pre.get("tcd") or {}).get("v") or [],
+        "venue_profile": iv.get("va") or {},
+        "venue_splits": iv.get("vsp") or {},
+        "bowling_split": iv.get("bs") or {},
+        "note": "Only fields present in the CREX embedded state are shown; empty/zero venue sample is not converted into invented averages."
+    }
     return {
-        "team_a": team_a, "team_b": team_b,
-        "raw_excerpt": combined[:6000],
-        "sources_ok": sum(bool(x.get("ok")) for x in (crex, cricbuzz)),
-        "source_errors": [x.get("error") for x in (crex, cricbuzz) if not x.get("ok")],
+        "team_a": team_a or "TEAM A", "team_b": team_b or "TEAM B",
+        "competition": series_name, "date_venue": " • ".join(x for x in [meta.get("t") or match.get("t"), venue_name] if x),
+        "ground": venue_name, "h2h_score": f"{a_h2h.get('w','—')} - {b_h2h.get('w','—')}" if a_h2h or b_h2h else _clean(iv.get("hth") or ""),
+        "h2h_label": "CREX HEAD-TO-HEAD SAMPLE",
+        "h2h_note": f"Sample: {a_h2h.get('tm','?')} meetings • Avg scores {a_h2h.get('avg','—')} / {b_h2h.get('avg','—')}" if a_h2h or b_h2h else "",
+        "form_a": recent_form, "form_b": "",
+        "players_a": [], "players_b": [], "player_pool": player_rows,
+        "venue_stats": venue_stats, "avg_score": str(a_h2h.get("avg") or ""),
+        "pace_wkts": str((iv.get("bs") or {}).get("f") or ""),
+        "spin_wkts": str((iv.get("bs") or {}).get("s") or ""),
+        "toss_note": "", "pitch_note": "",
+        "raw_state": state
     }
 
+
+def parse_source_bundle(crex: dict, icc: dict) -> dict:
+    extracted = _crex_state_bundle(crex) if crex.get("ok") else {}
+    icc_data = icc.get("icc_players") or {}
+    icc_players = icc_data.get("players") or []
+    return {
+        **extracted,
+        "icc_players": icc_players,
+        "icc_lineup_available": bool(icc_data.get("has_lineup")),
+        "icc_note": icc_data.get("note", ""),
+        "raw_excerpt": (crex.get("text", "")[:4000] if crex.get("ok") else "") + "\n" +
+                       (icc.get("text", "")[:2000] if icc.get("ok") else ""),
+        "sources_ok": sum(bool(x.get("ok")) for x in (crex, icc)),
+        "source_errors": [x.get("error") for x in (crex, icc) if not x.get("ok")],
+    }
 
 def _font(size: int, bold: bool = False):
     paths = [
