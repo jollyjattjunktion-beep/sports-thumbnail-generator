@@ -147,12 +147,17 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
         return ""
 
     current_team = ""
-    # Process labels and player links in their actual document order.
+    team_markers = []
+    # Process labels and player links in their actual document order. Record the
+    # actual markers seen so a bad source layout is diagnosable from the UI.
     for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "span", "a"]):
         if node.name != "a":
             team = marker_team(node)
             if team:
                 current_team = team
+                team_markers.append({"team": team, "tag": node.name,
+                                     "class": " ".join(node.get("class", []))[:100],
+                                     "text": _clean(node.get_text(" ", strip=True))[:80]})
             continue
 
         href = node.get("href", "")
@@ -193,6 +198,12 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
     return {
         "players": players, "india": india, "sri_lanka": sri_lanka,
         "unassigned": unassigned,
+        "team_markers": team_markers[:30],
+        "player_samples": [{"name": p["name"], "team": p["team"],
+                            "has_image": bool(p.get("image")),
+                            "profile_url": p.get("profile_url", "")}
+                           for p in players[:20]],
+        "image_count": sum(bool(p.get("image")) for p in players),
         "has_squads": bool(india and sri_lanka),
         "note": "" if india and sri_lanka else
             f"Cricbuzz HTML fetched, but only {len(india)} India and {len(sri_lanka)} Sri Lanka player profiles were confidently grouped ({len(unassigned)} unassigned). The app will not put a mixed list into either team box."
@@ -574,6 +585,17 @@ def show_match_preview_module():
                 st.caption(player.get("team", ""))
     else:
         st.warning("Cricbuzz squad extraction: " + (bundle.get("cricbuzz_note") or "No player profiles were extracted. A green source-fetch status only confirms the page loaded, not that player names were parsed."))
+    if st.session_state.get("mp_icc", {}).get("ok"):
+        cb_debug = (st.session_state["mp_icc"].get("cricbuzz_squads") or {})
+        with st.expander("Cricbuzz extraction diagnostics (share this if still blank)"):
+            st.write({"India": len(cb_debug.get("india", [])),
+                      "Sri Lanka": len(cb_debug.get("sri_lanka", [])),
+                      "Unassigned": len(cb_debug.get("unassigned", [])),
+                      "Portrait URLs found": cb_debug.get("image_count", 0)})
+            st.write("Team markers detected")
+            st.json(cb_debug.get("team_markers", []))
+            st.write("First extracted player links")
+            st.json(cb_debug.get("player_samples", []))
     if bundle.get("icc_note"):
         st.warning("ICC XI extraction: " + bundle["icc_note"])
     if bundle.get("icc_players"):
