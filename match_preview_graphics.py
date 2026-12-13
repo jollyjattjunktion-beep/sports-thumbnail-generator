@@ -113,127 +113,89 @@ def parse_icc_players(html: str) -> dict:
 
 
 def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
-    """Extract Cricbuzz squad profiles and reliably separate the two team sections."""
+    """Parse Cricbuzz squads by walking explicit IND/SL section markers in DOM order."""
     from urllib.parse import urljoin
 
     soup = BeautifulSoup(html, "html.parser")
     players, seen = [], set()
 
-    def team_label(value):
-        value = re.sub(r"[^a-z]+", " ", (value or "").lower()).strip()
-        is_india = value == "ind" or bool(re.search(r"\b(india|ind squad|indian squad)\b", value))
-        is_sl = value == "sl" or bool(re.search(r"\b(sri lanka|sri lankan|sl squad)\b", value))
-        if is_india == is_sl:
-            return ""
-        return "India" if is_india else "Sri Lanka"
-
-    # Build ordered team-section markers from headings and short labelled containers.
-    markers = []
-    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "div", "section", "span"]):
-        label = _clean(node.get_text(" ", strip=True))
-        if not label or len(label) > 90:
-            continue
-        team = team_label(label)
-        if team and (node.name.startswith("h") or node.name in ("section", "div")):
-            markers.append((len(str(node).split(">", 1)[0]), team))
-    # Prefer semantic squad headings and their document positions.
-    marker_nodes = []
-    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "div", "section", "span"]):
-        label = _clean(node.get_text(" ", strip=True))
-        if not label or len(label) > 90:
-            continue
-        team = team_label(label)
-        if team:
-            marker_nodes.append((node, team))
+    def marker_team(node):
+        label = _clean(node.get_text(" ", strip=True)).lower()
+        label = re.sub(r"[^a-z ]+", " ", label)
+        label = re.sub(r"\\s+", " ", label).strip()
+        # Only accept short, explicit team labels. Never classify a large parent
+        # containing both squads by whichever country name appears first.
+        if label in {"ind", "india", "india squad", "ind squad"}:
+            return "India"
+        if label in {"sl", "sri lanka", "sri lanka squad", "sl squad"}:
+            return "Sri Lanka"
+        return ""
 
     def image_for(anchor):
         node = anchor
-        for _ in range(6):
+        for _ in range(5):
             if node is None:
                 break
-            if hasattr(node, "find"):
-                img = node.find("img")
-                if img:
-                    src = (img.get("src") or img.get("data-src") or
-                           img.get("data-lazy-src") or img.get("data-original") or "")
-                    if src:
-                        return urljoin(page_url, src)
+            img = node.find("img") if hasattr(node, "find") else None
+            if img:
+                src = (img.get("src") or img.get("data-src") or img.get("data-lazy-src")
+                       or img.get("data-original") or img.get("srcset") or "")
+                if src:
+                    src = src.split(",")[0].strip().split(" ")[0]
+                    return urljoin(page_url, src)
             node = node.parent
         return ""
 
-    def closest_team(anchor):
-        # Check the nearest enclosing squad/card before relying on document order.
-        node = anchor
-        for _ in range(7):
-            if node is None:
-                break
-            if getattr(node, "get_text", None):
-                label = _clean(node.get_text(" ", strip=True))
-                team = team_label(label[:180])
-                if team:
-                    return team
-            node = node.parent
-        # Most Cricbuzz squad layouts place a team heading before its player cards.
-        previous = None
-        for heading, team in marker_nodes:
-            if heading.sourceline is not None and anchor.sourceline is not None:
-                if heading.sourceline <= anchor.sourceline:
-                    previous = team
-            else:
-                if heading is anchor or heading in anchor.find_all_previous():
-                    previous = team
-        return previous or ""
+    current_team = ""
+    # Process labels and player links in their actual document order.
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "span", "a"]):
+        if node.name != "a":
+            team = marker_team(node)
+            if team:
+                current_team = team
+            continue
 
-    for anchor in soup.find_all("a", href=True):
-        href = anchor.get("href", "")
-        if "/profiles/" not in href:
+        href = node.get("href", "")
+        if not re.search(r"/(?:profiles|players)/", href, re.I):
             continue
-        label = _clean(anchor.get_text(" ", strip=True))
-        name = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
-        if not name or len(name) > 55 or name.lower() in {"squad", "support staff"}:
+        label = _clean(node.get_text(" ", strip=True))
+        # Some player cards put the role next to the name; strip role labels only.
+        name = re.sub(r"\\s+(?:WK[- ]?Batter|Batter|Bowler|Batting Allrounder|Bowling Allrounder)$", "", label, flags=re.I)
+        name = re.sub(r"\\s*\\([^)]*\\)\\s*$", "", name).strip()
+        if not name or len(name) > 55 or name.lower() in {"squad", "support staff", "players"}:
             continue
-        team = closest_team(anchor)
-        key = (team, name.lower())
+        key = (current_team, name.casefold())
         if key in seen:
             continue
         seen.add(key)
         players.append({
-            "name": name, "team": team or "Unassigned",
-            "image": image_for(anchor), "profile_url": urljoin(page_url, href),
+            "name": name, "team": current_team or "Unassigned",
+            "image": image_for(node), "profile_url": urljoin(page_url, href),
             "status": "Cricbuzz squad page"
         })
 
-    # Attach portrait images by alt/title to a matching profile where possible.
+    # Attach lazy-loaded portraits by alt/title, including data-srcset variants.
     for img in soup.find_all("img"):
         name = _clean(img.get("alt") or img.get("title") or "")
-        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or img.get("data-original") or ""
-        if not name or not src or name.lower() in {"india", "sri lanka", "cricbuzz"}:
+        src = (img.get("src") or img.get("data-src") or img.get("data-lazy-src")
+               or img.get("data-original") or img.get("srcset") or "")
+        if not name or not src:
             continue
+        src = src.split(",")[0].strip().split(" ")[0]
         full_src = urljoin(page_url, src)
-        match = next((p for p in players if p["name"].lower() == name.lower()), None)
-        if match:
-            if not match.get("image"):
-                match["image"] = full_src
-        elif any(token in src.lower() for token in ("/i1/c", "player", "profile")):
-            players.append({"name": name, "team": "Unassigned", "image": full_src,
-                            "profile_url": "", "status": "Cricbuzz image alt text"})
+        match = next((p for p in players if p["name"].casefold() == name.casefold()), None)
+        if match and not match.get("image"):
+            match["image"] = full_src
 
     india = [p for p in players if p["team"] == "India"]
     sri_lanka = [p for p in players if p["team"] == "Sri Lanka"]
-
-    # If Cricbuzz uses an unlabelled two-column squad layout, inspect column/card
-    # containers for team names. Never dump an undifferentiated combined list into one team.
-    if not india or not sri_lanka:
-        for player in players:
-            if player["team"] == "Unassigned":
-                continue
-        # Keep unknowns separate; do not mislabel one side as the other.
+    unassigned = [p for p in players if p["team"] == "Unassigned"]
     return {
         "players": players, "india": india, "sri_lanka": sri_lanka,
-        "unassigned": [p for p in players if p["team"] == "Unassigned"],
-        "has_squads": bool(india or sri_lanka),
+        "unassigned": unassigned,
+        "has_squads": bool(india and sri_lanka),
         "note": "" if india and sri_lanka else
-            "Cricbuzz player profiles were fetched, but both team sections could not be confidently separated. The module will not place a combined list into one team's box."
+            f"Cricbuzz HTML fetched, but only {len(india)} India and {len(sri_lanka)} Sri Lanka player profiles were confidently grouped ({len(unassigned)} unassigned). The app will not put a mixed list into either team box."
     }
 
 
@@ -600,8 +562,9 @@ def show_match_preview_module():
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
         prediction_note = st.text_input("Selection / captaincy note", value="")
     bundle_text = bundle.get("raw_excerpt", "")
+    cb_players = bundle.get("cricbuzz_players", [])
     if bundle.get("cricbuzz_lineup_available"):
-        st.success(f"Cricbuzz squad players detected: {len(bundle.get('cricbuzz_players', []))}")
+        st.success(f"Cricbuzz players grouped: India {len(bundle.get('players_a', []))} • Sri Lanka {len(bundle.get('players_b', []))}")
         portrait_cols = st.columns(5)
         for idx, player in enumerate(bundle.get("cricbuzz_players", [])):
             with portrait_cols[idx % 5]:
@@ -609,8 +572,8 @@ def show_match_preview_module():
                     st.image(player["image"], width=76)
                 st.caption(player.get("name", ""))
                 st.caption(player.get("team", ""))
-    elif bundle.get("cricbuzz_note"):
-        st.warning("Cricbuzz squad extraction: " + bundle["cricbuzz_note"])
+    else:
+        st.warning("Cricbuzz squad extraction: " + (bundle.get("cricbuzz_note") or "No player profiles were extracted. A green source-fetch status only confirms the page loaded, not that player names were parsed."))
     if bundle.get("icc_note"):
         st.warning("ICC XI extraction: " + bundle["icc_note"])
     if bundle.get("icc_players"):
