@@ -121,8 +121,8 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
 
     def team_label(value):
         value = re.sub(r"[^a-z]+", " ", (value or "").lower()).strip()
-        is_india = bool(re.search(r"\b(india|ind squad|indian squad)\b", value))
-        is_sl = bool(re.search(r"\b(sri lanka|sri lankan|sl squad)\b", value))
+        is_india = value == "ind" or bool(re.search(r"\b(india|ind squad|indian squad)\b", value))
+        is_sl = value == "sl" or bool(re.search(r"\b(sri lanka|sri lankan|sl squad)\b", value))
         if is_india == is_sl:
             return ""
         return "India" if is_india else "Sri Lanka"
