@@ -171,16 +171,16 @@ def _crex_visible_bundle(crex: dict) -> dict:
     # Preserve section boundaries rather than flattening every label into one string.
     lines = [_clean(x) for x in soup.stripped_strings]
     lines = [x for x in lines if x]
-    text = "\\n".join(lines)
+    text = "\n".join(lines)
     title = _clean(crex.get("title", ""))
     header = title + " " + " ".join(lines[:35])
 
-    matchup = re.search(r"([A-Za-z][A-Za-z .&'-]{1,30})\\s+vs\\s+([A-Za-z][A-Za-z .&'-]{1,30})", header, re.I)
+    matchup = re.search(r"([A-Za-z][A-Za-z .&'-]{1,30})\s+vs\s+([A-Za-z][A-Za-z .&'-]{1,30})", header, re.I)
     team_a = matchup.group(1).strip() if matchup else ""
     team_b = matchup.group(2).strip() if matchup else ""
     # The CREX match heading is usually the most reliable team-name source.
     if not team_a or not team_b:
-        m = re.search(r"#\\s*([A-Z]{2,4})\\s+vs\\s+([A-Z]{2,4}),\\s*([^\\n]+)", text)
+        m = re.search(r"#\s*([A-Z]{2,4})\s+vs\s+([A-Z]{2,4}),\s*([^\n]+)", text)
         if m:
             team_a, team_b = m.group(1), m.group(2)
 
@@ -189,38 +189,38 @@ def _crex_visible_bundle(crex: dict) -> dict:
         return _clean(m.group(1)) if m else ""
 
     date_venue = ""
-    m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\\s*\\d{1,2}\\s+\\w+,?\\s+\\d{1,2}:\\d{2}\\s*(?:AM|PM).*?\\n([^\\n]+)", text, re.I)
+    m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\s*\d{1,2}\s+\w+,?\s+\d{1,2}:\d{2}\s*(?:AM|PM).*?\n([^\n]+)", text, re.I)
     if m:
-        date_venue = m.group(0).replace("\\n", " • ")
+        date_venue = m.group(0).replace("\n", " • ")
     else:
-        m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\\s*\\d{1,2}\\s+\\w+,?\\s+\\d{1,2}:\\d{2}\\s*(?:AM|PM)", text, re.I)
+        m = re.search(r"(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\s*\d{1,2}\s+\w+,?\s+\d{1,2}:\d{2}\s*(?:AM|PM)", text, re.I)
         if m:
             date_venue = m.group(0)
 
-    ground = after("ground", r"(?:Venue|Ground)\\s*\\n([^\\n]+)")
-    h2h = after("h2h", r"vs Head to Head\\s*\\n\\(Last\\s+\\d+\\s+matches\\)\\s*\\n([0-9]+\\s*-\\s*[0-9]+)")
-    h2h_label = after("h2h label", r"vs Head to Head\\s*\\n\\((Last\\s+\\d+\\s+matches)\\)")
+    ground = after("ground", r"(?:Venue|Ground)\s*\n([^\n]+)")
+    h2h = after("h2h", r"vs Head to Head\s*\n\(Last\s+\d+\s+matches\)\s*\n([0-9]+\s*-\s*[0-9]+)")
+    h2h_label = after("h2h label", r"vs Head to Head\s*\n\((Last\s+\d+\s+matches)\)")
     form_a = ""
     form_b = ""
     # Team form appears under '& Team Form (Last 5 matches)' with W/L markers.
-    form_section = re.search(r"& Team Form\\s*\\(Last 5 matches\\)(.*?)(?:vs Head to Head)", text, re.I | re.S)
+    form_section = re.search(r"& Team Form\s*\(Last 5 matches\)(.*?)(?:vs Head to Head)", text, re.I | re.S)
     if form_section:
         section = form_section.group(1)
-        chunks = re.split(r"(?m)^([^\\n]+)$", section)
+        chunks = re.split(r"(?m)^([^\n]+)$", section)
         # Extract compact consecutive W/L tokens and assign by order to the two teams.
-        forms = re.findall(r"(?<![A-Za-z])([WL](?:\\s+[WL]){4})(?![A-Za-z])", section)
+        forms = re.findall(r"(?<![A-Za-z])([WL](?:\s+[WL]){4})(?![A-Za-z])", section)
         if len(forms) >= 1: form_a = _clean(forms[0]).replace(" ", ", ")
         if len(forms) >= 2: form_b = _clean(forms[1]).replace(" ", ", ")
 
-    avg_1st = after("average first innings", r"Avg 1st Inns\\s*\\n([0-9]+)")
-    avg_2nd = after("average second innings", r"Avg 2st Inns\\s*\\n([0-9]+)")
-    win_bat = after("bat first", r"Win Bat first\\s*([0-9]+%)")
-    win_bowl = after("bowl first", r"Win Bowl first\\s*([0-9]+%)")
-    venue_matches = after("venue matches", r"Venue Stats\\s*\\n([0-9]+)\\s*\\nMatches")
+    avg_1st = after("average first innings", r"Avg 1st Inns\s*\n([0-9]+)")
+    avg_2nd = after("average second innings", r"Avg 2st Inns\s*\n([0-9]+)")
+    win_bat = after("bat first", r"Win Bat first\s*([0-9]+%)")
+    win_bowl = after("bowl first", r"Win Bowl first\s*([0-9]+%)")
+    venue_matches = after("venue matches", r"Venue Stats\s*\n([0-9]+)\s*\nMatches")
     toss_note = "Bat first " + win_bat + " • Bowl first " + win_bowl if win_bat or win_bowl else ""
     return {
         "team_a": team_a or "TEAM A", "team_b": team_b or "TEAM B",
-        "competition": after("series", r"([^\\n]+tour of[^\\n]+20\\d{2})"),
+        "competition": after("series", r"([^\n]+tour of[^\n]+20\d{2})"),
         "date_venue": date_venue, "ground": ground,
         "h2h_score": h2h, "h2h_label": h2h_label.upper() if h2h_label else "CREX H2H",
         "h2h_note": (f"CREX sample: {venue_matches} venue matches" if venue_matches else ""),
