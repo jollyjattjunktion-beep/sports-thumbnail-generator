@@ -156,7 +156,7 @@ def _crex_state_bundle(crex: dict) -> dict:
         "h2h_note": f"Sample: {a_h2h.get('tm','?')} meetings • Avg scores {a_h2h.get('avg','—')} / {b_h2h.get('avg','—')}" if a_h2h or b_h2h else "",
         "form_a": recent_form, "form_b": "",
         "players_a": [], "players_b": [], "player_pool": player_rows,
-        "venue_stats": venue_stats, "avg_score": str(a_h2h.get("avg") or ""),
+        "venue_stats": venue_stats, "avg_score": "",
         "pace_wkts": str((iv.get("bs") or {}).get("f") or ""),
         "spin_wkts": str((iv.get("bs") or {}).get("s") or ""),
         "toss_note": "", "pitch_note": "",
@@ -298,7 +298,7 @@ def show_match_preview_module():
                 st.session_state["mp_crex"] = crex
                 st.session_state["mp_icc"] = icc
                 st.session_state["mp_bundle"] = bundle
-                st.session_state["mp_team_a"] = bundle["team_a"]
+                st.session_state["mp_team_a"] = bundle.get("team_a", "TEAM A")
                 st.session_state["mp_team_b"] = bundle.get("team_b", "TEAM B")
                 for field, target in (("h2h_score","mp_h2h_score"),("h2h_label","mp_h2h_label"),
                                       ("h2h_note","mp_h2h_note"),("form_a","mp_form_a"),
@@ -339,13 +339,24 @@ def show_match_preview_module():
         avg_score = v2.text_input("Average 1st innings", value=st.session_state.get("mp_avg_score", ""))
         toss_note = v3.text_input("Toss / chase trend", value="")
         v4, v5, v6 = st.columns(3)
-        pace_wkts = v4.text_input("Pace wickets / share", value=st.session_state.get("mp_pace_wkts", ""))
-        spin_wkts = v5.text_input("Spin wickets / share", value=st.session_state.get("mp_spin_wkts", ""))
+        pace_wkts = v4.text_input("CREX bowling split (f)", value=st.session_state.get("mp_pace_wkts", ""))
+        spin_wkts = v5.text_input("CREX bowling split (s)", value=st.session_state.get("mp_spin_wkts", ""))
         pitch_note = v6.text_input("Pitch report", value="")
     with st.expander("6. Dream11 prediction", expanded=True):
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
         prediction_note = st.text_input("Selection / captaincy note", value="")
     bundle_text = bundle.get("raw_excerpt", "")
+    if bundle.get("icc_note"):
+        st.warning("ICC XI extraction: " + bundle["icc_note"])
+    if bundle.get("icc_players"):
+        st.success(f"ICC HTML player cards detected: {len(bundle['icc_players'])}")
+        for player in bundle["icc_players"]:
+            st.write(player.get("name", ""))
+            if player.get("image"):
+                st.image(player["image"], width=84)
+    if bundle.get("venue_stats"):
+        with st.expander("CREX venue data (raw extracted fields)"):
+            st.json(bundle["venue_stats"])
     with st.expander("Fetched source text (for checking extraction)"):
         if bundle_text:
             st.text(bundle_text[:6000])
@@ -358,7 +369,7 @@ def show_match_preview_module():
         "ground": ground, "avg_score": avg_score, "toss_note": toss_note,
         "pace_wkts": pace_wkts, "spin_wkts": spin_wkts, "pitch_note": pitch_note,
         "dream11_players": dream11_players, "prediction_note": prediction_note,
-        "source_flag": f"CREX/CRICBUZZ SOURCES FETCHED: {bundle.get('sources_ok',0)}/2  |  EDIT / VERIFY STATS BEFORE PUBLISHING",
+        "source_flag": f"CREX + ICC HTML FETCHED: {bundle.get('sources_ok',0)}/2  |  VERIFY XI / VENUE DATA BEFORE PUBLISHING",
     }
     st.divider()
     st.subheader("7. Generate the six-slide graphics")
