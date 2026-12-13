@@ -9,12 +9,12 @@ import io
 import json
 import re
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import requests
 import streamlit as st
 from bs4 import BeautifulSoup
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
@@ -22,9 +22,75 @@ HEADERS = {
 }
 TIMEOUT = (8, 22)
 
+TEAM_ALIASES = {
+    "ind": "India", "in": "India", "india": "India",
+    "indw": "India Women", "ind-w": "India Women", "india women": "India Women",
+    "sl": "Sri Lanka", "sri": "Sri Lanka", "sri lanka": "Sri Lanka",
+    "slw": "Sri Lanka Women", "sl-w": "Sri Lanka Women", "sri lanka women": "Sri Lanka Women",
+    "aus": "Australia", "australia": "Australia",
+    "ausw": "Australia Women", "aus-w": "Australia Women", "australia women": "Australia Women",
+    "eng": "England", "england": "England",
+    "engw": "England Women", "eng-w": "England Women", "england women": "England Women",
+    "pak": "Pakistan", "pakistan": "Pakistan",
+    "pakw": "Pakistan Women", "pak-w": "Pakistan Women", "pakistan women": "Pakistan Women",
+    "ban": "Bangladesh", "bangladesh": "Bangladesh",
+    "banw": "Bangladesh Women", "ban-w": "Bangladesh Women", "bangladesh women": "Bangladesh Women",
+    "sa": "South Africa", "rsa": "South Africa", "south africa": "South Africa",
+    "saw": "South Africa Women", "sa-w": "South Africa Women", "south africa women": "South Africa Women",
+    "nz": "New Zealand", "new zealand": "New Zealand",
+    "nzw": "New Zealand Women", "nz-w": "New Zealand Women", "new zealand women": "New Zealand Women",
+    "wi": "West Indies", "west indies": "West Indies",
+    "wiw": "West Indies Women", "wi-w": "West Indies Women", "west indies women": "West Indies Women",
+    "afg": "Afghanistan", "afghanistan": "Afghanistan",
+    "zim": "Zimbabwe", "zimbabwe": "Zimbabwe",
+    "ire": "Ireland", "ireland": "Ireland",
+    "ned": "Netherlands", "netherlands": "Netherlands",
+    "sco": "Scotland", "scotland": "Scotland",
+    "nep": "Nepal", "nepal": "Nepal",
+    "uae": "UAE", "usa": "USA", "oma": "Oman", "nam": "Namibia", "can": "Canada",
+    # Major franchise teams
+    "csk": "Chennai Super Kings", "mi": "Mumbai Indians", "rcb": "Royal Challengers Bengaluru",
+    "kkr": "Kolkata Knight Riders", "srh": "Sunrisers Hyderabad", "rr": "Rajasthan Royals",
+    "dc": "Delhi Capitals", "pbks": "Punjab Kings", "gt": "Gujarat Titans", "lsg": "Lucknow Super Giants",
+}
+
+PROFILE_HREF_RE = re.compile(r"/(?:profiles|players)/\d+", re.I)
+ROLE_SUFFIX_RE = re.compile(
+    r"\s+(?:WK[- ]?Batter|WK[- ]?Batsman|Batter|Batsman|Bowler|Batting Allrounder|Bowling Allrounder|All[- ]?Rounder)$",
+    re.I,
+)
+SUPPORT_STAFF_RE = re.compile(r"\bsupport\s*staff\b|\bcoaching\s*staff\b", re.I)
+
 
 def _clean(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _normalize_team_name(name: str) -> str:
+    raw = _clean(name)
+    if not raw:
+        return ""
+    cleaned = raw
+    # Cricbuzz labels occur in both "India (15) Squad" and "India Squad (15)" forms.
+    for _ in range(2):
+        cleaned = re.sub(r"\s*\(\d+\)\s*$", "", cleaned)
+        cleaned = re.sub(r"\s+(?:squad|players|team|playing\s*xi|xi|bench)\s*$", "", cleaned, flags=re.I)
+    key = re.sub(r"[^a-z0-9 -]+", " ", cleaned.lower())
+    key = re.sub(r"\s+", " ", key).strip()
+    if key in TEAM_ALIASES:
+        return TEAM_ALIASES[key]
+    compact = key.replace("-", " ").strip()
+    if compact in TEAM_ALIASES:
+        return TEAM_ALIASES[compact]
+    return cleaned
+
+
+def _teams_match(a: str, b: str) -> bool:
+    na = _normalize_team_name(a).lower()
+    nb = _normalize_team_name(b).lower()
+    if not na or not nb:
+        return False
+    return na == nb or na in nb or nb in na
 
 
 def _valid_source_url(url: str, allowed_hosts=("crex.com", "icc-cricket.com")) -> bool:
@@ -93,7 +159,6 @@ def parse_icc_players(html: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
     players = []
     seen = set()
-    # ICC player cards commonly expose a player name in alt/title and a portrait URL.
     for img in soup.find_all("img"):
         name = _clean(img.get("alt") or img.get("title") or "")
         src = img.get("src") or img.get("data-src") or img.get("data-lazy-src") or ""
@@ -106,118 +171,575 @@ def parse_icc_players(html: str) -> dict:
             seen.add(key)
             players.append({"name": name, "image": src, "status": "ICC page HTML"})
     text = _clean(soup.get_text(" ", strip=True))
-    # Do not parse generic ICC navigation, labels or arbitrary names as an XI.
     return {"players": players, "text": text[:30000],
             "has_lineup": bool(players), "note": "" if players else
             "ICC HTML contains a client-rendered match widget placeholder, not the scorecard XI. The page URL alone did not expose player rows or portraits in its static HTML."}
 
 
-def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
-    """Parse Cricbuzz squads by walking explicit IND/SL section markers in DOM order."""
-    from urllib.parse import urljoin
-
-    soup = BeautifulSoup(html, "html.parser")
-    players, seen = [], set()
-
-    def marker_team(node):
-        raw = _clean(node.get_text(" ", strip=True)).lower()
-        # Only exact short section labels count. Searching inside arbitrary DIV
-        # text caused every player card under a broad Sri Lanka container to be
-        # labelled Sri Lanka. Remove counters and common heading suffixes first.
-        label = re.sub(r"\s*\(\d+\)\s*$", "", raw)
-        label = re.sub(r"\s+(?:squad|players|team)\s*$", "", label)
-        label = re.sub(r"[^a-z ]+", " ", label)
-        label = re.sub(r"\s+", " ", label).strip()
-        if label in {"ind", "india"}:
-            return "India"
-        if label in {"sl", "sri lanka"}:
-            return "Sri Lanka"
+def _clean_cricbuzz_image_url(raw_src: str, page_url: str = "") -> str:
+    """Resolve Cricbuzz / Next.js portrait URLs and upgrade tiny thumbnails."""
+    src = (raw_src or "").strip()
+    if not src or src.startswith("data:"):
         return ""
-
-    def image_for(anchor):
-        node = anchor
-        for _ in range(8):
-            if node is None:
-                break
-            img = node.find("img") if hasattr(node, "find") else None
-            if img:
-                src = (img.get("data-src") or img.get("data-lazy-src") or
-                       img.get("data-original") or img.get("src") or img.get("srcset") or "")
-                if src:
-                    src = src.split(",")[0].strip().split(" ")[0]
-                    if src.startswith("//"):
-                        src = "https:" + src
-                    return urljoin(page_url, src)
-            node = node.parent
+    # Pick the highest-resolution entry if srcset was passed.
+    if "," in src and " " in src:
+        parts = [p.strip().split(" ")[0] for p in src.split(",") if p.strip()]
+        src = parts[-1] if parts else src.split(",")[0].strip().split(" ")[0]
+    else:
+        src = src.split(" ")[0]
+    if src.startswith("//"):
+        src = "https:" + src
+    full = urljoin(page_url or "https://www.cricbuzz.com/", src)
+    parsed = urlparse(full)
+    # Unwrap Next.js image proxy URLs: /_next/image?url=https%3A%2F%2Fstatic.cricbuzz.com%2F...
+    if "/_next/image" in parsed.path:
+        qs = parse_qs(parsed.query)
+        inner = (qs.get("url") or [""])[0]
+        if inner:
+            full = unquote(inner)
+            if full.startswith("//"):
+                full = "https:" + full
+            elif full.startswith("/"):
+                full = urljoin("https://www.cricbuzz.com/", full)
+    low = full.lower()
+    if any(skip in low for skip in ("placeholder", "default-avatar", "/flags/", "cb_logo", "cricbuzz-logo", ".svg")):
         return ""
+    # Upgrade tiny Cricbuzz CDN portraits (e.g. 40x40 / 50x50 / 75x75) to 225x225.
+    if "cricbuzz.com/a/img/v1/" in low:
+        full = re.sub(r"/v1/\d+x\d+/", "/v1/225x225/", full)
+        full = re.sub(r"([?&])d=low\b", r"\1d=high", full)
+    return full
 
-    current_team = ""
-    team_markers = []
-    # Process labels and player links in their actual document order. Record the
-    # actual markers seen so a bad source layout is diagnosable from the UI.
-    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "span", "a"]):
-        if node.name != "a":
-            # Ignore generic containers; only headings or short leaf-like labels
-            # can switch the active team section.
-            if node.name in {"div", "section", "span"} and len(_clean(node.get_text(" ", strip=True))) > 35:
+
+def _cricbuzz_face_image_url(face_image_id) -> str:
+    """Build official Cricbuzz CDN portrait URL from a numeric faceImageId."""
+    if face_image_id in (None, "", 0, "0"):
+        return ""
+    digits = re.sub(r"\D+", "", str(face_image_id))
+    if not digits or digits == "0":
+        return ""
+    return f"https://static.cricbuzz.com/a/img/v1/225x225/i1/c{digits}/i.jpg"
+
+
+def _teams_from_cricbuzz_meta(soup: BeautifulSoup, page_url: str = "") -> tuple[str, str]:
+    """Infer (team1, team2) names from Cricbuzz URL slug or <title>."""
+    path_parts = urlparse(page_url or "").path.lower().split("/")
+    slug = next((p for p in path_parts if "-vs-" in p), "")
+    if slug:
+        m = re.search(r"^([a-z0-9]+(?:w)?)-vs-([a-z0-9]+(?:w)?)(?:-|$)", slug)
+        if m:
+            t1 = _normalize_team_name(m.group(1))
+            t2 = _normalize_team_name(m.group(2))
+            if t1 and t2 and t1.casefold() != t2.casefold():
+                return t1, t2
+    title = _clean(soup.title.get_text(" ", strip=True)) if soup.title else ""
+    m = re.search(r"([A-Za-z][A-Za-z .&-]{1,30}?)\s+vs\s+([A-Za-z][A-Za-z .&-]{1,30}?)(?:,|\||-|Squads|Match|$)", title, re.I)
+    if m:
+        t1 = _normalize_team_name(m.group(1))
+        t2 = _normalize_team_name(m.group(2))
+        if t1 and t2 and t1.casefold() != t2.casefold():
+            return t1, t2
+    return "", ""
+
+
+def _extract_balanced_json_objects(text: str, anchor_pattern: str, max_hits: int = 8) -> list[dict]:
+    """Extract balanced JSON objects around a regex anchor inside script text."""
+    results = []
+    decoder = json.JSONDecoder()
+    for match in re.finditer(anchor_pattern, text):
+        if len(results) >= max_hits:
+            break
+        pos = match.start()
+        # Walk backward to the enclosing '{'
+        start = text.rfind("{", max(0, pos - 400), pos + 1)
+        if start == -1:
+            continue
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                results.append(obj)
+        except ValueError:
+            continue
+    return results
+
+
+def _players_from_json_team_block(team_block: dict, team_name: str, page_url: str = "") -> list[dict]:
+    """Extract player dicts (skipping support staff) from a Cricbuzz JSON team block."""
+    if not isinstance(team_block, dict):
+        return []
+    raw_players = []
+    # Cricbuzz JSON can store players under `players` (dict of sections or list) or `player` (list).
+    container = team_block.get("players") or team_block.get("player") or team_block.get("squad") or []
+    if isinstance(container, dict):
+        for section_key, section_val in container.items():
+            if SUPPORT_STAFF_RE.search(str(section_key)):
                 continue
-            team = marker_team(node)
-            if team:
-                current_team = team
-                team_markers.append({"team": team, "tag": node.name,
-                                     "class": " ".join(node.get("class", []))[:100],
-                                     "text": _clean(node.get_text(" ", strip=True))[:80]})
-            continue
+            if isinstance(section_val, list):
+                raw_players.extend(section_val)
+            elif isinstance(section_val, dict) and isinstance(section_val.get("player"), list):
+                raw_players.extend(section_val["player"])
+    elif isinstance(container, list):
+        for item in container:
+            if isinstance(item, dict) and isinstance(item.get("player"), list):
+                cat = str(item.get("category") or item.get("title") or "")
+                if SUPPORT_STAFF_RE.search(cat):
+                    continue
+                raw_players.extend(item["player"])
+            elif isinstance(item, dict):
+                raw_players.append(item)
 
-        href = node.get("href", "")
-        if not re.search(r"/(?:profiles|players)/", href, re.I):
+    extracted, seen = [], set()
+    for p in raw_players:
+        if not isinstance(p, dict):
             continue
-        label = _clean(node.get_text(" ", strip=True))
-        # Some player cards put the role next to the name; strip role labels only.
-        name = re.sub(r"\s+(?:WK[- ]?Batter|Batter|Bowler|Batting Allrounder|Bowling Allrounder)$", "", label, flags=re.I)
-        name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
-        if not name or len(name) > 55 or name.lower() in {"squad", "support staff", "players"}:
+        if p.get("isSupportStaff") or p.get("isHeader"):
             continue
-        key = (current_team, name.casefold())
+        role = _clean(p.get("role") or p.get("playingRole") or "")
+        if SUPPORT_STAFF_RE.search(role):
+            continue
+        name = _clean(p.get("name") or p.get("fullName") or p.get("nickName") or "")
+        if not name or len(name) > 55:
+            continue
+        key = name.casefold()
         if key in seen:
             continue
         seen.add(key)
-        players.append({
-            "name": name, "team": current_team or "Unassigned",
-            "image": image_for(node), "profile_url": urljoin(page_url, href),
-            "status": "Cricbuzz squad page"
+        face_id = p.get("faceImageId") or p.get("imageId") or p.get("faceImgId")
+        img_url = _cricbuzz_face_image_url(face_id)
+        if not img_url and p.get("imageUrl"):
+            img_url = _clean_cricbuzz_image_url(str(p.get("imageUrl")), page_url)
+        pid = p.get("id") or p.get("playerId")
+        profile_url = f"https://www.cricbuzz.com/profiles/{pid}" if pid else ""
+        tags = []
+        if p.get("captain"):
+            tags.append("C")
+        if p.get("keeper"):
+            tags.append("WK")
+        display_name = f"{name} ({', '.join(tags)})" if tags else name
+        extracted.append({
+            "name": name,
+            "display_name": display_name,
+            "role": role,
+            "team": team_name,
+            "image": img_url,
+            "profile_url": profile_url,
+            "status": "Cricbuzz embedded JSON",
         })
+    return extracted
 
-    # Attach lazy-loaded portraits by alt/title, including data-srcset variants.
-    for img in soup.find_all("img"):
-        name = _clean(img.get("alt") or img.get("title") or "")
-        src = (img.get("src") or img.get("data-src") or img.get("data-lazy-src")
-               or img.get("data-original") or img.get("srcset") or "")
-        if not name or not src:
+
+def _parse_cricbuzz_embedded_json(html: str, page_url: str = "") -> tuple[str, str, list[dict], list[dict]] | None:
+    """Strategy 1: Parse squad JSON from __NEXT_DATA__ or Next.js RSC self.__next_f.push scripts."""
+    soup = BeautifulSoup(html, "html.parser")
+    candidates = []
+
+    next_data = soup.find("script", id="__NEXT_DATA__")
+    if next_data and (next_data.string or next_data.get_text()):
+        try:
+            candidates.append(json.loads(next_data.string or next_data.get_text()))
+        except ValueError:
+            pass
+
+    # Collect Next.js App Router RSC payload strings and unescape them.
+    rsc_chunks = []
+    for script in soup.find_all("script"):
+        txt = script.string or script.get_text() or ""
+        if not txt:
             continue
-        src = src.split(",")[0].strip().split(" ")[0]
-        full_src = urljoin(page_url, src)
-        match = next((p for p in players if p["name"].casefold() == name.casefold()), None)
-        if match and not match.get("image"):
-            match["image"] = full_src
+        if "__next_f.push" in txt:
+            for m in re.finditer(r'self\.__next_f\.push\(\[\s*\d+\s*,\s*"((?:\\.|[^"\\])*)"\s*\]\)', txt):
+                try:
+                    rsc_chunks.append(json.loads('"' + m.group(1) + '"'))
+                except ValueError:
+                    pass
+        elif '"team1"' in txt and '"team2"' in txt:
+            candidates.extend(_extract_balanced_json_objects(txt, r'"team1"\s*:', max_hits=6))
 
-    india = [p for p in players if p["team"] == "India"]
-    sri_lanka = [p for p in players if p["team"] == "Sri Lanka"]
-    unassigned = [p for p in players if p["team"] == "Unassigned"]
+    if rsc_chunks:
+        combined_rsc = "".join(rsc_chunks)
+        candidates.extend(_extract_balanced_json_objects(combined_rsc, r'"team1"\s*:', max_hits=10))
+
+    for root in candidates:
+        for obj in _walk_dicts(root):
+            t1_obj = obj.get("team1")
+            t2_obj = obj.get("team2")
+            if not (isinstance(t1_obj, dict) and isinstance(t2_obj, dict)):
+                continue
+            t1_meta = t1_obj.get("team") if isinstance(t1_obj.get("team"), dict) else t1_obj
+            t2_meta = t2_obj.get("team") if isinstance(t2_obj.get("team"), dict) else t2_obj
+            t1_name = _normalize_team_name(
+                t1_meta.get("teamName") or t1_meta.get("name") or t1_meta.get("teamSName") or ""
+            )
+            t2_name = _normalize_team_name(
+                t2_meta.get("teamName") or t2_meta.get("name") or t2_meta.get("teamSName") or ""
+            )
+            p1 = _players_from_json_team_block(t1_obj, t1_name or "Team A", page_url)
+            p2 = _players_from_json_team_block(t2_obj, t2_name or "Team B", page_url)
+            if p1 and p2:
+                return (t1_name or "Team A"), (t2_name or "Team B"), p1, p2
+    return None
+
+
+def _extract_anchor_player_info(anchor, page_url: str = "") -> dict | None:
+    """Extract clean player name, role, portrait image, and profile URL from a player <a>."""
+    href = anchor.get("href", "")
+    if not PROFILE_HREF_RE.search(href):
+        return None
+
+    # Prefer the player's own name text rather than concatenated role/subtext.
+    parts = [_clean(s) for s in anchor.stripped_strings if _clean(s)]
+    role = ""
+    if parts:
+        raw_name = parts[0]
+        if len(parts) >= 2:
+            role_candidate = parts[1]
+            if re.search(r"batter|batsman|bowler|allrounder|all-rounder|wk|keeper", role_candidate, re.I):
+                role = role_candidate
+    else:
+        raw_name = _clean(anchor.get_text(" ", strip=True))
+
+    name = ROLE_SUFFIX_RE.sub("", raw_name)
+    name = re.sub(r"\s*\((?:C|VC|WK|C\s*&\s*WK|WK\s*&\s*C)\)\s*$", "", name, flags=re.I).strip()
+    name = re.sub(r"\s*\([^)]*\)\s*$", "", name).strip()
+    if not name or len(name) > 55 or name.lower() in {"squad", "support staff", "players", "playing xi", "bench"}:
+        return None
+
+    # Search for a portrait <img> strictly within this player's own card (never crossing
+    # into a container that holds multiple player profile links).
+    img_url = ""
+    node = anchor
+    for _ in range(4):
+        if node is None or not hasattr(node, "find_all"):
+            break
+        if node is not anchor and len(node.find_all("a", href=PROFILE_HREF_RE)) > 1:
+            break
+        for img in node.find_all("img"):
+            for attr in ("data-src", "data-lazy-src", "data-srcset", "data-original-src",
+                     "data-original", "srcset", "src"):
+                candidate = _clean_cricbuzz_image_url(img.get(attr) or "", page_url)
+                if candidate:
+                    img_url = candidate
+                    break
+            if img_url:
+                break
+        if img_url:
+            break
+        node = node.parent
+
     return {
-        "players": players, "india": india, "sri_lanka": sri_lanka,
-        "unassigned": unassigned,
-        "team_markers": team_markers[:30],
-        "player_samples": [{"name": p["name"], "team": p["team"],
-                            "has_image": bool(p.get("image")),
-                            "profile_url": p.get("profile_url", "")}
-                           for p in players[:20]],
-        "image_count": sum(bool(p.get("image")) for p in players),
-        "has_squads": bool(india and sri_lanka),
-        "note": "" if india and sri_lanka else
-            f"Cricbuzz HTML fetched, but only {len(india)} India and {len(sri_lanka)} Sri Lanka player profiles were confidently grouped ({len(unassigned)} unassigned). The app will not put a mixed list into either team box."
+        "name": name,
+        "role": role,
+        "image": img_url,
+        "profile_url": urljoin(page_url or "https://www.cricbuzz.com/", href),
+        "status": "Cricbuzz squad page",
     }
 
+
+def _node_classes(node) -> str:
+    if not node or not hasattr(node, "get"):
+        return ""
+    cls = node.get("class") or []
+    return " ".join(cls).lower() if isinstance(cls, list) else str(cls).lower()
+
+
+def _card_side_hint(anchor) -> str:
+    """Detect whether a player card uses explicit left/right styling classes."""
+    node = anchor
+    for _ in range(4):
+        if node is None:
+            break
+        if node is not anchor and hasattr(node, "find_all") and len(node.find_all("a", href=PROFILE_HREF_RE)) > 1:
+            break
+        cls = _node_classes(node)
+        if any(tok in cls for tok in ("cb-player-card-right", "cb-play11-rt-col", "cb-sqd-rt-col", "flex-row-reverse", "text-right", "justify-end")):
+            return "right"
+        if any(tok in cls for tok in ("cb-player-card-left", "cb-play11-lft-col", "cb-sqd-lft-col", "text-left", "justify-start")):
+            return "left"
+        node = node.parent
+    return ""
+
+
+def _split_anchors_two_columns(anchors: list) -> tuple[list, list, str]:
+    """Split side-by-side Cricbuzz squad anchors into (left_anchors, right_anchors, method)."""
+    if len(anchors) < 2:
+        return [], [], ""
+
+    # 1. Explicit left/right card classes (classic cb-player-card-left/right or Tailwind flex-row-reverse/text-right)
+    left_styled, right_styled, neutral = [], [], []
+    for a in anchors:
+        side = _card_side_hint(a)
+        if side == "left":
+            left_styled.append(a)
+        elif side == "right":
+            right_styled.append(a)
+        else:
+            neutral.append(a)
+    if left_styled and right_styled:
+        return left_styled, right_styled, "css-left-right-cards"
+    # Often only the right side has `flex-row-reverse` / `text-right` while the left side is default.
+    if right_styled and neutral and len(right_styled) >= 3 and len(neutral) >= 3:
+        return neutral, right_styled, "css-right-reversed-cards"
+
+    # 2. Lowest Common Ancestor (LCA) two-column container split (left column div vs right column div)
+    def ancestor_chain(tag):
+        chain = []
+        cur = tag
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.parent
+        return list(reversed(chain))
+
+    chains = [ancestor_chain(a) for a in anchors]
+    min_len = min(len(c) for c in chains)
+    lca = None
+    lca_idx = 0
+    for idx in range(min_len):
+        first = chains[0][idx]
+        if all(c[idx] is first for c in chains):
+            lca = first
+            lca_idx = idx
+        else:
+            break
+
+    if lca is not None:
+        # Group anchors by which direct child of LCA they descend from.
+        buckets = []
+        bucket_map = {}
+        for a, ch in zip(anchors, chains):
+            if lca_idx + 1 >= len(ch):
+                continue
+            child = ch[lca_idx + 1]
+            cid = id(child)
+            if cid not in bucket_map:
+                bucket_map[cid] = []
+                buckets.append((child, bucket_map[cid]))
+            bucket_map[cid].append(a)
+
+        # Case A: Two sibling column containers (each containing multiple players)
+        populated = [(child, items) for child, items in buckets if len(items) >= 3]
+        if len(populated) == 2:
+            return populated[0][1], populated[1][1], "dom-two-column-containers"
+
+        # Case B: Multiple paired rows where each row has 2 direct child cells (left cell, right cell)
+        row_left, row_right = [], []
+        paired_rows = 0
+        for row_node, items in buckets:
+            if len(items) == 2:
+                row_left.append(items[0])
+                row_right.append(items[1])
+                paired_rows += 1
+        if paired_rows >= 4 and len(row_left) >= 4 and len(row_right) >= 4:
+            return row_left, row_right, "dom-paired-rows"
+
+    return [], [], ""
+
+
+def parse_cricbuzz_squads(html: str, page_url: str = "", team_a_hint: str = "", team_b_hint: str = "") -> dict:
+    """Parse Cricbuzz squads for any two teams using embedded JSON first, then 2-column & sequential DOM."""
+    soup = BeautifulSoup(html, "html.parser")
+    meta_t1, meta_t2 = _teams_from_cricbuzz_meta(soup, page_url)
+    hint_a = _normalize_team_name(team_a_hint)
+    hint_b = _normalize_team_name(team_b_hint)
+
+    # Strategy 1: Embedded structured JSON (Next.js __NEXT_DATA__ / RSC self.__next_f.push)
+    json_res = _parse_cricbuzz_embedded_json(html, page_url)
+    if json_res:
+        t1_name, t2_name, t1_players, t2_players = json_res
+        all_players = t1_players + t2_players
+        return _build_cricbuzz_result(
+            t1_name, t2_name, t1_players, t2_players, [],
+            team_markers=[{"team": t1_name, "source": "json"}, {"team": t2_name, "source": "json"}],
+            method="embedded-json",
+        )
+
+    # Collect short team markers from headings/labels (supporting ANY team in TEAM_ALIASES or hints)
+    allowed_team_names = set(TEAM_ALIASES.values())
+    if meta_t1:
+        allowed_team_names.add(meta_t1)
+    if meta_t2:
+        allowed_team_names.add(meta_t2)
+    if hint_a:
+        allowed_team_names.add(hint_a)
+    if hint_b:
+        allowed_team_names.add(hint_b)
+
+    def detect_marker_team(node) -> str:
+        raw = _clean(node.get_text(" ", strip=True))
+        if not raw or len(raw) > 40:
+            return ""
+        norm = _normalize_team_name(raw)
+        if not norm:
+            return ""
+        # Check against known team names / hints (exact match after stripping counters & "squad")
+        for candidate in allowed_team_names:
+            if norm.casefold() == candidate.casefold():
+                return candidate
+        return ""
+
+    # Identify Support Staff boundary so coaches/physios don't pollute playing squads.
+    support_nodes = set()
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "span", "p"]):
+        txt = _clean(node.get_text(" ", strip=True))
+        if txt and len(txt) <= 30 and SUPPORT_STAFF_RE.fullmatch(txt):
+            support_nodes.add(id(node))
+
+    # Walk DOM in document order: collect team markers and squad player anchors (stopping at Support Staff).
+    team_markers = []
+    ordered_unique_teams = []
+    squad_anchors = []
+    sequential_pairs = []  # (current_team, anchor)
+    current_team = ""
+    in_support_staff = False
+
+    for node in soup.find_all(["h1", "h2", "h3", "h4", "h5", "h6", "div", "section", "span", "p", "a"]):
+        if id(node) in support_nodes:
+            in_support_staff = True
+            continue
+        if node.name != "a":
+            if node.name in {"div", "section", "span", "p"} and len(_clean(node.get_text(" ", strip=True))) > 35:
+                continue
+            tm = detect_marker_team(node)
+            if tm:
+                current_team = tm
+                team_markers.append({
+                    "team": tm, "tag": node.name,
+                    "class": _node_classes(node)[:100],
+                    "text": _clean(node.get_text(" ", strip=True))[:80],
+                })
+                if tm not in ordered_unique_teams:
+                    ordered_unique_teams.append(tm)
+            continue
+
+        if in_support_staff:
+            continue
+        # Skip anchors inside header/nav/footer chrome
+        if node.find_parent(["header", "nav", "footer"]):
+            continue
+        href = node.get("href", "")
+        if not PROFILE_HREF_RE.search(href):
+            continue
+        squad_anchors.append(node)
+        sequential_pairs.append((current_team, node))
+
+    # Match URL / CREX hints define team order; a single detected DOM heading
+    # must never reorder the teams.
+    if meta_t1 and meta_t2:
+        t1_name, t2_name = meta_t1, meta_t2
+    elif hint_a and hint_b:
+        t1_name, t2_name = hint_a, hint_b
+    elif len(ordered_unique_teams) >= 2:
+        t1_name, t2_name = ordered_unique_teams[0], ordered_unique_teams[1]
+    elif len(ordered_unique_teams) == 1:
+        only = ordered_unique_teams[0]
+        other = next((x for x in (meta_t1, meta_t2, hint_a, hint_b)
+                      if x and not _teams_match(x, only)), "Team B")
+        if meta_t1 or hint_a:
+            t1_name, t2_name = meta_t1 or hint_a, meta_t2 or hint_b or other
+        else:
+            t1_name, t2_name = only, other
+    else:
+        t1_name, t2_name = "Team A", "Team B"
+
+    def build_player_list(anchor_list, team_label):
+        out, seen = [], set()
+        for a in anchor_list:
+            info = _extract_anchor_player_info(a, page_url)
+            if not info:
+                continue
+            key = info["name"].casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            info["team"] = team_label
+            out.append(info)
+        return out
+
+    # Prefer explicit team-heading groups when BOTH are present. If one heading
+    # is missing, fall back to the actual two-column player-card layout.
+    seq_t1 = [a for tm, a in sequential_pairs if _teams_match(tm, t1_name)]
+    seq_t2 = [a for tm, a in sequential_pairs if _teams_match(tm, t2_name)]
+    seq_un = [a for tm, a in sequential_pairs if tm and
+              not _teams_match(tm, t1_name) and not _teams_match(tm, t2_name)]
+
+    t1_players = build_player_list(seq_t1, t1_name)
+    t2_players = build_player_list(seq_t2, t2_name)
+    unassigned = build_player_list(seq_un, "Unassigned")
+    method = "sequential-dom-headings"
+
+    if not (t1_players and t2_players):
+        left_anchors, right_anchors, split_method = _split_anchors_two_columns(squad_anchors)
+        left_players = build_player_list(left_anchors, t1_name)
+        right_players = build_player_list(right_anchors, t2_name)
+        # Accept a visual split only when both sides contain meaningful rosters.
+        if len(left_players) >= 3 and len(right_players) >= 3:
+            t1_players, t2_players, unassigned = left_players, right_players, []
+            method = split_method or "two-column-dom"
+
+    all_players = t1_players + t2_players + unassigned
+
+    # Attach lazy-loaded portraits by img alt/title across the page for any player still missing an image
+    img_by_name = {}
+    for img in soup.find_all("img"):
+        alt = _clean(img.get("alt") or img.get("title") or "")
+        if not alt:
+            continue
+        for attr in ("data-src", "data-lazy-src", "data-original", "src", "srcset"):
+            cleaned = _clean_cricbuzz_image_url(img.get(attr) or "", page_url)
+            if cleaned:
+                img_by_name.setdefault(alt.casefold(), cleaned)
+                break
+    for p in all_players:
+        if not p.get("image"):
+            hit = img_by_name.get(p["name"].casefold())
+            if hit:
+                p["image"] = hit
+
+    return _build_cricbuzz_result(t1_name, t2_name, t1_players, t2_players, unassigned, team_markers, method)
+
+
+def _build_cricbuzz_result(
+    t1_name: str,
+    t2_name: str,
+    t1_players: list[dict],
+    t2_players: list[dict],
+    unassigned: list[dict],
+    team_markers: list[dict],
+    method: str,
+) -> dict:
+    all_players = t1_players + t2_players + unassigned
+    has_squads = bool(t1_players and t2_players)
+    # Keep legacy keys ("india", "sri_lanka") populated when relevant while exposing generic team1/team2.
+    india = t1_players if _teams_match(t1_name, "India") else (t2_players if _teams_match(t2_name, "India") else [])
+    sri_lanka = t1_players if _teams_match(t1_name, "Sri Lanka") else (t2_players if _teams_match(t2_name, "Sri Lanka") else [])
+    return {
+        "team1_name": t1_name,
+        "team2_name": t2_name,
+        "team1_players": t1_players,
+        "team2_players": t2_players,
+        "players": all_players,
+        "india": india,
+        "sri_lanka": sri_lanka,
+        "unassigned": unassigned,
+        "method": method,
+        "team_markers": team_markers[:30],
+        "player_samples": [
+            {
+                "name": p["name"],
+                "team": p["team"],
+                "has_image": bool(p.get("image")),
+                "image": p.get("image", ""),
+                "profile_url": p.get("profile_url", ""),
+            }
+            for p in all_players[:24]
+        ],
+        "image_count": sum(bool(p.get("image")) for p in all_players),
+        "has_squads": has_squads,
+        "note": "" if has_squads else (
+            f"Cricbuzz HTML fetched ({method}), but only {len(t1_players)} {t1_name} and "
+            f"{len(t2_players)} {t2_name} player profiles were confidently grouped "
+            f"({len(unassigned)} unassigned). The app will not put a mixed list into either team box."
+        ),
+    }
 
 
 def _crex_state_bundle(crex: dict) -> dict:
@@ -226,10 +748,8 @@ def _crex_state_bundle(crex: dict) -> dict:
     meta = meta_rows[0] if meta_rows else {}
     sv = state.get("https://api.goscorer.com/api/v3/getSV3") or {}
     iv = state.get("https://api.goscorer.com/api/v3/getIV4?key=" + str((state.get("match-10MF") or {}).get("fkey", ""))) or {}
-    # Mapping endpoint carries team/player/venue/series names keyed by CREX IDs.
     mapping = state.get("https://oc.crickapi.com/mapping/getHomeMapDatamatchinfo") or {}
     names = {str(x.get("f_key")): x.get("n") for x in mapping.get("p", []) if isinstance(x, dict)}
-    team_map = {str(x.get("f_key")): x for x in mapping.get("t", []) if isinstance(x, dict)}
     venue_map = {str(x.get("f_key")): x.get("n") for x in mapping.get("v", []) if isinstance(x, dict)}
     series_map = {str(x.get("f_key")): x.get("n") for x in mapping.get("s", []) if isinstance(x, dict)}
     pre = state.get("https://stats.crickapi.com/live/getPreLiveStats") or {}
@@ -245,11 +765,9 @@ def _crex_state_bundle(crex: dict) -> dict:
     series_name = _clean(series_map.get(str(match.get("sf") or sv.get("sf") or ""), ""))
     player_rows = []
     for key, player_name in names.items():
-        # Team membership can be inferred only when player key occurs in the CREX
-        # match player-comparison string; that list is a squad pool, not a confirmed XI.
         player_rows.append({"name": player_name, "crex_id": key, "image": "",
                             "team": "", "status": "CREX squad pool; XI not confirmed"})
-    recent_form = ""  # CREX tf is a compact combined form code; do not mislabel it as one team's recent results.
+    recent_form = ""
     venue_stats = {
         "venue": venue_name,
         "venue_sample": (pre.get("tcd") or {}).get("v") or [],
@@ -278,31 +796,20 @@ def _crex_visible_bundle(crex: dict) -> dict:
     """Parse the visible CREX match-up sections from HTML text as a reliable fallback."""
     html = crex.get("html") or ""
     soup = BeautifulSoup(html, "html.parser")
-    # Preserve section boundaries rather than flattening every label into one string.
     lines = [_clean(x) for x in soup.stripped_strings]
     lines = [x for x in lines if x]
     text = "\n".join(lines)
-    title = _clean(crex.get("title", ""))
-    header = title + " " + " ".join(lines[:35])
 
-    # Prefer the stable CREX URL slug (e.g. ind-vs-sl) over a greedy title regex.
     slug = urlparse(crex.get("url", "")).path.lower().split("/")
     match_slug = next((part for part in slug if "-vs-" in part), "")
-    code_pair = re.search(r"(?:^|/)([a-z]{2,4})-vs-([a-z]{2,4})(?:-|$)", match_slug)
-    aliases = {
-        "ind": "India", "in": "India", "sl": "Sri Lanka", "sri": "Sri Lanka",
-        "aus": "Australia", "eng": "England", "pak": "Pakistan", "ban": "Bangladesh",
-        "sa": "South Africa", "nz": "New Zealand", "wi": "West Indies",
-        "afg": "Afghanistan", "zim": "Zimbabwe", "ire": "Ireland", "ned": "Netherlands"
-    }
-    team_a = aliases.get(code_pair.group(1), "") if code_pair else ""
-    team_b = aliases.get(code_pair.group(2), "") if code_pair else ""
-    # Fallback to short uppercase match codes printed in CREX HTML.
+    code_pair = re.search(r"(?:^|/)([a-z]{2,5})-vs-([a-z]{2,5})(?:-|$)", match_slug)
+    team_a = TEAM_ALIASES.get(code_pair.group(1), "") if code_pair else ""
+    team_b = TEAM_ALIASES.get(code_pair.group(2), "") if code_pair else ""
     if not team_a or not team_b:
-        m = re.search(r"#\\s*([A-Z]{2,4})\\s+vs\\s+([A-Z]{2,4}),", text)
+        m = re.search(r"#\s*([A-Z]{2,5})\s+vs\s+([A-Z]{2,5}),", text)
         if m:
-            team_a = team_a or aliases.get(m.group(1).lower(), m.group(1))
-            team_b = team_b or aliases.get(m.group(2).lower(), m.group(2))
+            team_a = team_a or TEAM_ALIASES.get(m.group(1).lower(), m.group(1))
+            team_b = team_b or TEAM_ALIASES.get(m.group(2).lower(), m.group(2))
 
     def after(label, pattern):
         m = re.search(pattern, text, re.I | re.S)
@@ -322,15 +829,14 @@ def _crex_visible_bundle(crex: dict) -> dict:
     h2h_label = after("h2h label", r"vs Head to Head\s*\n\((Last\s+\d+\s+matches)\)")
     form_a = ""
     form_b = ""
-    # Team form appears under '& Team Form (Last 5 matches)' with W/L markers.
     form_section = re.search(r"& Team Form\s*\(Last 5 matches\)(.*?)(?:vs Head to Head)", text, re.I | re.S)
     if form_section:
         section = form_section.group(1)
-        chunks = re.split(r"(?m)^([^\n]+)$", section)
-        # Extract compact consecutive W/L tokens and assign by order to the two teams.
         forms = re.findall(r"(?<![A-Za-z])([WL](?:\s+[WL]){4})(?![A-Za-z])", section)
-        if len(forms) >= 1: form_a = _clean(forms[0]).replace(" ", ", ")
-        if len(forms) >= 2: form_b = _clean(forms[1]).replace(" ", ", ")
+        if len(forms) >= 1:
+            form_a = _clean(forms[0]).replace(" ", ", ")
+        if len(forms) >= 2:
+            form_b = _clean(forms[1]).replace(" ", ", ")
 
     avg_1st = after("average first innings", r"Avg 1st Inns\s*\n([0-9]+)")
     avg_2nd = after("average second innings", r"Avg 2st Inns\s*\n([0-9]+)")
@@ -364,36 +870,77 @@ def _crex_visible_bundle(crex: dict) -> dict:
 def parse_source_bundle(crex: dict, icc: dict) -> dict:
     extracted = _crex_state_bundle(crex) if crex.get("ok") else {}
     visible = _crex_visible_bundle(crex) if crex.get("ok") else {}
-    # Visible CREX page sections are authoritative for the fields explicitly printed
-    # on the page; embedded API payload remains a fallback for additional stats.
     for key, value in visible.items():
         if value not in (None, "", [], {}):
             extracted[key] = value
+
+    # Resolve team names from CREX URL slug when available.
+    match_slug = next((part for part in urlparse(crex.get("url", "")).path.lower().split("/") if "-vs-" in part), "")
+    pair = re.search(r"([a-z]{2,5})-vs-([a-z]{2,5})", match_slug)
+    if pair:
+        extracted["team_a"] = TEAM_ALIASES.get(pair.group(1), extracted.get("team_a") or "TEAM A")
+        extracted["team_b"] = TEAM_ALIASES.get(pair.group(2), extracted.get("team_b") or "TEAM B")
+
     icc_data = icc.get("icc_players") or {}
     icc_players = icc_data.get("players") or []
     cb_data = icc.get("cricbuzz_squads") or {}
-    india_players = cb_data.get("india") or []
-    sl_players = cb_data.get("sri_lanka") or []
-    # Resolve display names from the CREX URL even if CREX embedded state has no team fields.
-    match_slug = next((part for part in urlparse(crex.get("url", "")).path.lower().split("/") if "-vs-" in part), "")
-    pair = re.search(r"([a-z]{2,4})-vs-([a-z]{2,4})", match_slug)
-    aliases = {"ind":"India","in":"India","sl":"Sri Lanka","sri":"Sri Lanka","aus":"Australia",
-               "eng":"England","pak":"Pakistan","ban":"Bangladesh","sa":"South Africa",
-               "nz":"New Zealand","wi":"West Indies","afg":"Afghanistan","zim":"Zimbabwe",
-               "ire":"Ireland","ned":"Netherlands"}
-    if pair:
-        extracted["team_a"] = aliases.get(pair.group(1), extracted.get("team_a") or "TEAM A")
-        extracted["team_b"] = aliases.get(pair.group(2), extracted.get("team_b") or "TEAM B")
-    # Preserve independently verified groups even if one side is missing; never
-    # dump all extracted links into a single team's box.
-    if extracted.get("team_a") == "Sri Lanka":
-        extracted["players_a"] = [p["name"] for p in sl_players]
-        extracted["players_b"] = [p["name"] for p in india_players]
+
+    # Re-parse Cricbuzz with CREX team hints if initial fetch had no hints and failed to split.
+    if icc.get("ok") and icc.get("html") and not cb_data.get("has_squads") and extracted.get("team_a") and extracted.get("team_b"):
+        cb_data = parse_cricbuzz_squads(
+            icc["html"], icc.get("url", ""),
+            team_a_hint=extracted.get("team_a", ""),
+            team_b_hint=extracted.get("team_b", ""),
+        )
+        icc["cricbuzz_squads"] = cb_data
+
+    t1_name = cb_data.get("team1_name") or ""
+    t2_name = cb_data.get("team2_name") or ""
+    t1_players = cb_data.get("team1_players") or []
+    t2_players = cb_data.get("team2_players") or []
+
+    # If CREX wasn't provided, adopt team names directly from Cricbuzz.
+    if not extracted.get("team_a") or extracted.get("team_a") == "TEAM A":
+        if t1_name:
+            extracted["team_a"] = t1_name
+    if not extracted.get("team_b") or extracted.get("team_b") == "TEAM B":
+        if t2_name:
+            extracted["team_b"] = t2_name
+
+    # Align Cricbuzz team1/team2 with Team A / Team B boxes.
+    team_a_label = extracted.get("team_a") or t1_name or "TEAM A"
+    team_b_label = extracted.get("team_b") or t2_name or "TEAM B"
+    # Populate each team independently when at least one side was extracted.
+    if t1_players or t2_players:
+        if _teams_match(team_a_label, t2_name) and _teams_match(team_b_label, t1_name):
+            players_a_objs, players_b_objs = t2_players, t1_players
+        else:
+            players_a_objs, players_b_objs = t1_players, t2_players
+        extracted["players_a"] = [p.get("display_name") or p["name"] for p in players_a_objs]
+        extracted["players_b"] = [p.get("display_name") or p["name"] for p in players_b_objs]
     else:
-        extracted["players_a"] = [p["name"] for p in india_players]
-        extracted["players_b"] = [p["name"] for p in sl_players]
+        players_a_objs, players_b_objs = [], []
+        extracted["players_a"] = []
+        extracted["players_b"] = []
+
+    # Build normalized name -> portrait URL lookup for both UI and graphics rendering.
+    player_images = {}
+    for p in (players_a_objs + players_b_objs + cb_data.get("players", []) + icc_players):
+        img = p.get("image") or ""
+        if not img:
+            continue
+        for candidate in (p.get("name", ""), p.get("display_name", "")):
+            norm_key = _normalize_player_key(candidate)
+            if norm_key:
+                player_images.setdefault(norm_key, img)
+
     return {
         **extracted,
+        "team_a": team_a_label,
+        "team_b": team_b_label,
+        "players_a_objs": players_a_objs,
+        "players_b_objs": players_b_objs,
+        "player_images": player_images,
         "cricbuzz_players": cb_data.get("players", []),
         "cricbuzz_lineup_available": bool(cb_data.get("has_squads")),
         "cricbuzz_note": cb_data.get("note", ""),
@@ -405,6 +952,52 @@ def parse_source_bundle(crex: dict, icc: dict) -> dict:
         "sources_ok": sum(bool(x.get("ok")) for x in (crex, icc)),
         "source_errors": [x.get("error") for x in (crex, icc) if not x.get("ok")],
     }
+
+
+def _normalize_player_key(label: str) -> str:
+    """Normalize a player line (e.g. 'WK — Rohit Sharma (C)') for portrait matching."""
+    text = _clean(label)
+    text = re.sub(r"^(?:WK|BAT|AR|ALL|BOWL)\s*[—–\-:]\s*", "", text, flags=re.I)
+    text = re.sub(r"\s*\([^)]*\)", "", text)
+    text = re.sub(r"[^a-z ]+", " ", text.lower())
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _fetch_portrait_image(url: str, cache: dict | None = None) -> Image.Image | None:
+    """Download and cache a player portrait image for 16:9 card rendering."""
+    if not url:
+        return None
+    if cache is not None and url in cache:
+        return cache[url]
+    try:
+        image_headers = {
+            **HEADERS,
+            "Referer": "https://www.cricbuzz.com/",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        resp = requests.get(url, headers=image_headers, timeout=(5, 15))
+        resp.raise_for_status()
+        img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        if cache is not None:
+            cache[url] = img
+        return img
+    except Exception:
+        if cache is not None:
+            cache[url] = None
+        return None
+
+
+def _make_circular_portrait(img: Image.Image, size: int = 96, border_color=(255, 218, 120)) -> Image.Image:
+    """Center-crop a player portrait into a crisp circular avatar with a subtle border."""
+    # Bias crop slightly upward (centering=(0.5, 0.25)) so heads/faces stay framed.
+    fitted = ImageOps.fit(img.convert("RGBA"), (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.25))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).ellipse((2, 2, size - 3, size - 3), fill=255)
+    out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    out.paste(fitted, (0, 0), mask)
+    ImageDraw.Draw(out).ellipse((1, 1, size - 2, size - 2), outline=border_color, width=3)
+    return out
+
 
 def _font(size: int, bold: bool = False):
     paths = [
@@ -423,13 +1016,12 @@ def _fit_text(draw, text, max_width, start_size, bold=False, min_size=18):
     size = start_size
     while size > min_size:
         font = _font(size, bold)
-        if draw.textbbox((0, 0), text, font=font)[2] <= max_width:
-            return font
+        if draw.textbbox((0, 0), text, font=font)[2] <= max_width:            return font
         size -= 2
     return _font(min_size, bold)
 
 
-def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) -> Image.Image:
+def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, portrait_cache: dict | None = None) -> Image.Image:
     """Render one branded 16:9 frame. Colours/layout intentionally differ by panel."""
     palettes = {
         "intro": ((9, 16, 37), (20, 92, 150), (255, 190, 64)),
@@ -442,7 +1034,6 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
     bg, accent, gold = palettes[kind]
     image = Image.new("RGB", (width, height), bg)
     draw = ImageDraw.Draw(image)
-    # Broad diagonal ambient panels + restrained broadcast frame.
     draw.polygon([(0, 0), (width * .56, 0), (width * .38, height), (0, height)], fill=accent)
     draw.rectangle((26, 26, width - 26, height - 26), outline=gold, width=5)
     draw.text((70, 45), "PREET SPORTS  •  MATCH PREVIEW", font=_font(28, True), fill=(255, 255, 255))
@@ -468,24 +1059,47 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
         draw.text((width/2 - 235, 850), "MATCH ANALYSIS  |  PRE-MATCH", font=_font(29, True), fill="white")
     elif kind in ("team_a", "team_b", "dream11"):
         players = data.get("players_a" if kind == "team_a" else "players_b" if kind == "team_b" else "dream11_players", [])
-        if isinstance(players, str): players = [x.strip() for x in players.splitlines() if x.strip()]
-        if not players: players = ["Player details not available — edit roster"]
+        if isinstance(players, str):
+            players = [x.strip() for x in players.splitlines() if x.strip()]
+        if not players:
+            players = ["Player details not available — edit roster"]
+        include_portraits = data.get("include_portraits", True)
+        player_images = data.get("player_images") or {}
         columns = 4 if kind != "dream11" else 3
         cell_w = (width - 180) // columns
-        for i, player in enumerate(players[:15 if kind == "dream11" else 18]):
+        max_players = 15 if kind == "dream11" else 16
+        for i, player in enumerate(players[:max_players]):
             row, col = divmod(i, columns)
             x = 90 + col * cell_w
-            y = 280 + row * 175
-            draw.rounded_rectangle((x, y, x + cell_w - 24, y + 135), radius=18, fill=(12, 19, 30), outline=gold, width=3)
-            player = _clean(player)[:34]
-            f = _fit_text(draw, player, cell_w - 55, 32, True, 18)
-            bb = draw.textbbox((0, 0), player, font=f)
-            draw.text((x + (cell_w - 24 - (bb[2]-bb[0]))/2, y + 48), player, font=f, fill="white")
-        draw.text((90, 980), "PLAYER NAMES / ROLES ARE EDITABLE BEFORE EXPORT", font=_font(22, True), fill=gold)
+            y = 265 + row * 170
+            card_w = cell_w - 24
+            card_h = 135
+            draw.rounded_rectangle((x, y, x + card_w, y + card_h), radius=18, fill=(12, 19, 30), outline=gold, width=3)
+            player_text = _clean(player)[:34]
+            portrait_img = None
+            if include_portraits and player_images:
+                img_url = player_images.get(_normalize_player_key(player_text), "")
+                if img_url:
+                    portrait_img = _fetch_portrait_image(img_url, cache=portrait_cache)
+            if portrait_img is not None:
+                avatar = _make_circular_portrait(portrait_img, size=92, border_color=gold)
+                image.paste(avatar, (x + 16, y + (card_h - 92) // 2), avatar)
+                text_left = x + 122
+                text_max_w = card_w - 138
+                f = _fit_text(draw, player_text, text_max_w, 28, True, 17)
+                bb = draw.textbbox((0, 0), player_text, font=f)
+                text_h = bb[3] - bb[1]
+                draw.text((text_left, y + (card_h - text_h) / 2 - 4), player_text, font=f, fill="white")
+            else:
+                f = _fit_text(draw, player_text, card_w - 40, 30, True, 18)
+                bb = draw.textbbox((0, 0), player_text, font=f)
+                draw.text((x + (card_w - (bb[2]-bb[0]))/2, y + 48), player_text, font=f, fill="white")
+        draw.text((90, 965), "PLAYER NAMES / ROLES ARE EDITABLE BEFORE EXPORT", font=_font(22, True), fill=gold)
     elif kind == "h2h":
         draw.text((width/2 - 310, 320), _clean(data.get("h2h_label", "LAST 10 MEETINGS")), font=_font(38, True), fill="white")
         score = _clean(data.get("h2h_score", "—  :  —"))
-        sf = _font(150, True); sb = draw.textbbox((0,0), score, font=sf)
+        sf = _font(150, True)
+        sb = draw.textbbox((0, 0), score, font=sf)
         draw.text(((width-(sb[2]-sb[0]))/2, 405), score, font=sf, fill=gold)
         draw.text((160, 700), f"{team_a}:  {_clean(data.get('form_a','Not supplied'))}", font=_font(38, True), fill="white")
         draw.text((width/2 + 40, 700), f"{team_b}:  {_clean(data.get('form_b','Not supplied'))}", font=_font(38, True), fill="white")
@@ -503,7 +1117,6 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
             draw.text((x+28, y+20), label, font=_font(27, True), fill=gold)
             value = _clean(value)[:65]
             draw.text((x+28, y+76), value, font=_fit_text(draw, value, 700, 34, True, 20), fill="white")
-    # Footer source stamp is honest and makes missing verification visible.
     source_flag = _clean(data.get("source_flag", "SOURCE CHECK REQUIRED"))
     draw.rectangle((26, height-83, width-26, height-26), fill=(5, 9, 18))
     draw.text((55, height-69), source_flag[:110], font=_font(22, True), fill=gold)
@@ -513,6 +1126,12 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080) ->
 def show_match_preview_module():
     st.header("🎬 Match Preview Graphics Studio")
     st.caption("CREX match HTML + Cricbuzz squad page (player names and portraits) · six editable 16:9 graphics")
+    st.session_state.setdefault("mp_team_a_edit", "TEAM A")
+    st.session_state.setdefault("mp_team_b_edit", "TEAM B")
+    st.session_state.setdefault("mp_players_a_edit", "")
+    st.session_state.setdefault("mp_players_b_edit", "")
+    st.session_state.setdefault("mp_portrait_cache", {})
+
     with st.expander("1. Match data sources", expanded=True):
         c1, c2 = st.columns(2)
         crex_url = c1.text_input("CREX match URL", placeholder="https://crex.com/cricket-live-score/...")
@@ -549,8 +1168,8 @@ def show_match_preview_module():
     st.divider()
     st.subheader("2. Match information")
     a, b = st.columns(2)
-    team_a = a.text_input("Team A", value=st.session_state.get("mp_team_a", "TEAM A"), key="mp_team_a_edit")
-    team_b = b.text_input("Team B", value=st.session_state.get("mp_team_b", "TEAM B"), key="mp_team_b_edit")
+    team_a = a.text_input("Team A", key="mp_team_a_edit")
+    team_b = b.text_input("Team B", key="mp_team_b_edit")
     c, d = st.columns(2)
     competition = c.text_input("Tournament / series", value=st.session_state.get("mp_competition", ""))
     date_venue = d.text_input("Match date • time • venue", value=st.session_state.get("mp_date_venue", ""))
@@ -558,7 +1177,41 @@ def show_match_preview_module():
         p1, p2 = st.columns(2)
         players_a = p1.text_area(f"{team_a} players (one per line)", key="mp_players_a_edit", height=250, placeholder="Player 1\nPlayer 2\n...")
         players_b = p2.text_area(f"{team_b} players (one per line)", key="mp_players_b_edit", height=250, placeholder="Player 1\nPlayer 2\n...")
-        st.caption("Cricbuzz squad names are imported automatically. A squad is not a confirmed playing XI; verify the final 11 at toss.")
+        st.caption("Cricbuzz squad names are imported automatically into Team A and Team B. A squad is not a confirmed playing XI; verify the final 11 at toss.")
+        include_portraits = st.checkbox("Show fetched player portraits on Team A, Team B & Dream11 graphics", value=True, key="mp_include_portraits")
+
+    # Show fetched Team A and Team B player portraits right below the squad boxes.
+    players_a_objs = bundle.get("players_a_objs") or []
+    players_b_objs = bundle.get("players_b_objs") or []
+    cb_data = st.session_state.get("mp_icc", {}).get("cricbuzz_squads", {})
+    if players_a_objs or players_b_objs:
+        img_count = sum(bool(p.get("image")) for p in (players_a_objs + players_b_objs))
+        st.success(
+            f"Cricbuzz squads loaded ({cb_data.get('method', 'parsed')}): "
+            f"{team_a} ({len(players_a_objs)}) • {team_b} ({len(players_b_objs)}) • "
+            f"Player portraits: {img_count}"
+        )
+        with st.expander(f"Fetched player images — {team_a} & {team_b}", expanded=True):
+            for group_label, group_players in ((team_a, players_a_objs), (team_b, players_b_objs)):
+                if not group_players:
+                    continue
+                st.markdown(f"**{group_label} ({len(group_players)} players)**")
+                portrait_cols = st.columns(5)
+                for idx, player in enumerate(group_players):
+                    with portrait_cols[idx % 5]:
+                        portrait = _fetch_portrait_image(
+                            player.get("image", ""),
+                            cache=st.session_state.get("mp_portrait_cache", {}),
+                        )
+                        if portrait is not None:
+                            st.image(portrait, width=84)
+                        else:
+                            st.caption("Portrait unavailable")
+                        role_suffix = f"\n{player['role']}" if player.get("role") else ""
+                        st.caption(f"{player.get('display_name') or player.get('name', '')}{role_suffix}")
+    elif st.session_state.get("mp_icc", {}).get("ok"):
+        st.warning("Cricbuzz squad extraction: " + (bundle.get("cricbuzz_note") or "No player profiles were extracted. A green source-fetch status only confirms the page loaded, not that player names were parsed."))
+
     with st.expander("4. Head-to-head & recent form", expanded=True):
         x1, x2, x3 = st.columns(3)
         h2h_score = x1.text_input("H2H score", value=st.session_state.get("mp_h2h_score", ""), placeholder="3 - 7")
@@ -579,33 +1232,16 @@ def show_match_preview_module():
         dream11_players = st.text_area("Predicted XI (one player per line; add (C) / (VC) in text)", height=220, placeholder="WK — Player 1\nBAT — Player 2\nAR — Player 3 (C)\nBOWL — Player 4 (VC)")
         prediction_note = st.text_input("Selection / captaincy note", value="")
     bundle_text = bundle.get("raw_excerpt", "")
-    cb_players = bundle.get("cricbuzz_players", [])
-    if bundle.get("cricbuzz_players"):
-        cb_data = st.session_state.get("mp_icc", {}).get("cricbuzz_squads", {})
-        st.info(f"Cricbuzz extraction: India {len(cb_data.get('india', []))} • Sri Lanka {len(cb_data.get('sri_lanka', []))} • Unassigned {len(cb_data.get('unassigned', []))} • Portrait URLs {cb_data.get('image_count', 0)}")
-        for group_label, group_players in (("India", cb_data.get("india", [])),
-                                           ("Sri Lanka", cb_data.get("sri_lanka", [])),
-                                           ("Unassigned — needs source verification", cb_data.get("unassigned", []))):
-            if not group_players:
-                continue
-            st.markdown(f"**{group_label} player portraits**")
-            portrait_cols = st.columns(5)
-            for idx, player in enumerate(group_players):
-                with portrait_cols[idx % 5]:
-                    if player.get("image"):
-                        st.image(player["image"], width=76)
-                    else:
-                        st.caption("Portrait unavailable")
-                    st.caption(player.get("name", ""))
-    else:
-        st.warning("Cricbuzz squad extraction: " + (bundle.get("cricbuzz_note") or "No player profiles were extracted. A green source-fetch status only confirms the page loaded, not that player names were parsed."))
     if st.session_state.get("mp_icc", {}).get("ok"):
         cb_debug = (st.session_state["mp_icc"].get("cricbuzz_squads") or {})
-        with st.expander("Cricbuzz extraction diagnostics (share this if still blank)"):
-            st.write({"India": len(cb_debug.get("india", [])),
-                      "Sri Lanka": len(cb_debug.get("sri_lanka", [])),
-                      "Unassigned": len(cb_debug.get("unassigned", [])),
-                      "Portrait URLs found": cb_debug.get("image_count", 0)})
+        with st.expander("Cricbuzz extraction diagnostics"):
+            st.write({
+                "Parser method": cb_debug.get("method", ""),
+                cb_debug.get("team1_name", "Team 1"): len(cb_debug.get("team1_players", [])),
+                cb_debug.get("team2_name", "Team 2"): len(cb_debug.get("team2_players", [])),
+                "Unassigned": len(cb_debug.get("unassigned", [])),
+                "Portrait URLs found": cb_debug.get("image_count", 0),
+            })
             st.write("Team markers detected")
             st.json(cb_debug.get("team_markers", []))
             st.write("First extracted player links")
@@ -628,12 +1264,15 @@ def show_match_preview_module():
             st.info("Fetch one or both sources to view any readable page text.")
     data = {
         "team_a": team_a, "team_b": team_b, "competition": competition, "date_venue": date_venue,
-        "players_a": players_a, "players_b": players_b, "h2h_score": h2h_score,
+        "players_a": players_a, "players_b": players_b,
+        "player_images": bundle.get("player_images") or {},
+        "include_portraits": include_portraits,
+        "h2h_score": h2h_score,
         "form_a": form_a, "form_b": form_b, "h2h_label": h2h_label, "h2h_note": h2h_note,
         "ground": ground, "avg_score": avg_score, "toss_note": toss_note,
         "pace_wkts": pace_wkts, "spin_wkts": spin_wkts, "pitch_note": pitch_note,
         "dream11_players": dream11_players, "prediction_note": prediction_note,
-        "source_flag": f"CREX + ICC HTML FETCHED: {bundle.get('sources_ok',0)}/2  |  VERIFY XI / VENUE DATA BEFORE PUBLISHING",
+        "source_flag": f"CREX + CRICBUZZ HTML FETCHED: {bundle.get('sources_ok',0)}/2  |  VERIFY XI / VENUE DATA BEFORE PUBLISHING",
     }
     st.divider()
     st.subheader("7. Generate the six-slide graphics")
@@ -641,18 +1280,21 @@ def show_match_preview_module():
     names = ["01 Match intro", "02 Team A probable XI", "03 Team B probable XI", "04 Head-to-head", "05 Pitch & venue", "06 Dream11 prediction"]
     if st.button("✨ Render all 6 graphics", type="primary", use_container_width=True):
         with st.spinner("Rendering 1920 × 1080 PNG graphics..."):
-            rendered = [(name, render_card(kind, data)) for kind, name in zip(kinds, names)]
+            cache = st.session_state.get("mp_portrait_cache", {})
+            rendered = [(name, render_card(kind, data, portrait_cache=cache)) for kind, name in zip(kinds, names)]
             st.session_state["mp_rendered"] = rendered
     for name, image in st.session_state.get("mp_rendered", []):
         with st.expander(name, expanded=True):
             st.image(image, use_container_width=True)
-            buf = io.BytesIO(); image.save(buf, format="PNG", optimize=True)
+            buf = io.BytesIO()
+            image.save(buf, format="PNG", optimize=True)
             st.download_button(f"Download {name} PNG", data=buf.getvalue(), file_name=re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", mime="image/png", use_container_width=True, key="dl_" + name)
     if st.session_state.get("mp_rendered"):
         import zipfile
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, image in st.session_state["mp_rendered"]:
-                png = io.BytesIO(); image.save(png, format="PNG", optimize=True)
+                png = io.BytesIO()
+                image.save(png, format="PNG", optimize=True)
                 archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", png.getvalue())
         st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_buffer.getvalue(), file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", type="primary", use_container_width=True)
