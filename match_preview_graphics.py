@@ -231,7 +231,7 @@ def _clean_cricbuzz_image_url(raw_src: str, page_url: str = "") -> str:
         return ""
     # Upgrade tiny Cricbuzz CDN portraits (e.g. 40x40 / 50x50 / 75x75) to 225x225.
     if "cricbuzz.com/a/img/v1/" in low:
-        full = re.sub(r"/v1/\d+x\d+/", "/v1/225x225/", full)
+        full = re.sub(r"/v1/\d+x\d+/", "/v1/300x300/", full)
         full = re.sub(r"([?&])d=low\b", r"\1d=high", full)
     return full
 
@@ -247,7 +247,7 @@ def _cricbuzz_face_image_url(face_image_id) -> str:
     digits = re.sub(r"\D+", "", str(face_image_id))
     if not digits or digits == "0":
         return ""
-    return f"https://static.cricbuzz.com/a/img/v1/225x225/i1/c{digits}/i.jpg"
+    return f"https://static.cricbuzz.com/a/img/v1/300x300/i1/c{digits}/i.jpg"
 
 
 def _extract_image_from_player_dict(p: dict, page_url: str = "") -> str:
@@ -1183,15 +1183,18 @@ def _fetch_portrait_image(url: str, cache: dict | None = None) -> Image.Image | 
         return None
 
 
-def _make_circular_portrait(img: Image.Image, size: int = 96, border_color=(255, 218, 120)) -> Image.Image:
-    """Center-crop a player portrait into a crisp circular avatar with a subtle border."""
-    # Bias crop slightly upward (centering=(0.5, 0.25)) so heads/faces stay framed.
+def _make_circular_portrait(img: Image.Image, size: int = 96, border_color=(255, 218, 120), border_width: int = 3) -> Image.Image:
+    """Center-crop a player portrait into a crisp circular avatar with subtle 4K sharpening."""
     fitted = ImageOps.fit(img.convert("RGBA"), (size, size), method=Image.Resampling.LANCZOS, centering=(0.5, 0.25))
+    # Subtle unsharp mask keeps upscaled 4K portraits razor-sharp without haloing
+    rgb_sharp = fitted.convert("RGB").filter(ImageFilter.UnsharpMask(radius=1.1, percent=115, threshold=3))
+    fitted = rgb_sharp.convert("RGBA")
+    pad = max(2, border_width)
     mask = Image.new("L", (size, size), 0)
-    ImageDraw.Draw(mask).ellipse((2, 2, size - 3, size - 3), fill=255)
+    ImageDraw.Draw(mask).ellipse((pad, pad, size - pad - 1, size - pad - 1), fill=255)
     out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     out.paste(fitted, (0, 0), mask)
-    ImageDraw.Draw(out).ellipse((1, 1, size - 2, size - 2), outline=border_color, width=3)
+    ImageDraw.Draw(out).ellipse((1, 1, size - 2, size - 2), outline=border_color, width=border_width)
     return out
 
 
@@ -1243,9 +1246,45 @@ def _wrap_text(draw, text: str, font, max_width: int, max_lines: int = 2) -> lis
     return lines[:max_lines]
 
 
+YOUTUBE_COLOR_THEMES = {
+    "YouTube Prime Broadcast (Electric Blue • Crimson • Gold)": {
+        "intro": ((10, 32, 82), (4, 9, 24), (28, 118, 255), (255, 208, 70)),
+        "team_a": ((76, 10, 28), (16, 4, 10), (226, 36, 60), (255, 210, 88)),
+        "team_b": ((8, 36, 86), (4, 12, 30), (24, 136, 255), (92, 228, 255)),
+        "h2h": ((14, 26, 76), (5, 9, 26), (42, 110, 255), (255, 208, 70)),
+        "venue": ((7, 56, 56), (4, 18, 20), (18, 184, 152), (255, 212, 92)),
+        "dream11": ((8, 60, 34), (4, 20, 12), (22, 184, 92), (255, 212, 71)),
+    },
+    "Stadium Night Neon (Violet • Electric Cyan • Amber)": {
+        "intro": ((34, 14, 78), (8, 5, 24), (138, 62, 255), (255, 198, 58)),
+        "team_a": ((74, 12, 54), (16, 4, 18), (236, 46, 126), (255, 212, 86)),
+        "team_b": ((10, 32, 74), (5, 10, 26), (0, 186, 255), (104, 240, 255)),
+        "h2h": ((28, 16, 72), (8, 6, 24), (112, 72, 255), (255, 204, 68)),
+        "venue": ((10, 48, 62), (4, 16, 24), (16, 196, 186), (255, 216, 96)),
+        "dream11": ((8, 54, 42), (4, 18, 16), (24, 198, 118), (255, 214, 78)),
+    },
+    "Championship Gold & Obsidian (Black • Metallic Gold • Ruby)": {
+        "intro": ((26, 22, 14), (8, 8, 10), (218, 162, 34), (255, 216, 98)),
+        "team_a": ((62, 12, 18), (14, 5, 8), (206, 36, 52), (255, 214, 96)),
+        "team_b": ((16, 26, 44), (6, 10, 18), (52, 128, 214), (255, 216, 102)),
+        "h2h": ((24, 22, 18), (7, 8, 12), (212, 158, 36), (255, 216, 98)),
+        "venue": ((14, 38, 34), (5, 14, 14), (24, 148, 122), (255, 216, 98)),
+        "dream11": ((12, 44, 26), (5, 16, 10), (30, 156, 84), (255, 218, 92)),
+    },
+    "Classic TV Broadcast (Star Blue • Broadcast Red • Gold)": {
+        "intro": ((12, 36, 92), (6, 14, 34), (20, 102, 212), (255, 198, 64)),
+        "team_a": ((64, 12, 24), (18, 6, 12), (192, 30, 46), (255, 212, 104)),
+        "team_b": ((10, 34, 72), (5, 14, 30), (24, 112, 196), (112, 220, 255)),
+        "h2h": ((14, 30, 74), (6, 12, 28), (36, 98, 202), (255, 206, 84)),
+        "venue": ((10, 48, 48), (5, 18, 20), (22, 142, 118), (246, 216, 110)),
+        "dream11": ((10, 52, 32), (5, 20, 12), (26, 146, 80), (255, 212, 78)),
+    },
+}
+
+
 def _draw_gradient_bg(width: int, height: int, top_rgb: tuple, bot_rgb: tuple, glow_rgb: tuple, kind: str) -> Image.Image:
-    """Create a rich broadcast studio backdrop with gradient, optional stadium texture, and light beams."""
-    # Fast vertical gradient via 1xH strip resized cleanly
+    """Create a 4K-ready broadcast studio backdrop with gradient, optional stadium texture, and light beams."""
+    s = width / 1920.0
     strip = Image.new("RGB", (1, height))
     px = strip.load()
     for y in range(height):
@@ -1257,7 +1296,6 @@ def _draw_gradient_bg(width: int, height: int, top_rgb: tuple, bot_rgb: tuple, g
         )
     base = strip.resize((width, height), Image.Resampling.BILINEAR).convert("RGBA")
 
-    # Subtly blend stadium photo if present in the repo directory for authentic depth
     stadium_candidates = [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "the-football-stadium-is-empty-during-the-day-clean-grass-no-markings-copy-space-horizontal-format-photo.jpg"),
         "the-football-stadium-is-empty-during-the-day-clean-grass-no-markings-copy-space-horizontal-format-photo.jpg",
@@ -1266,8 +1304,8 @@ def _draw_gradient_bg(width: int, height: int, top_rgb: tuple, bot_rgb: tuple, g
         if os.path.isfile(path):
             try:
                 st_img = ImageOps.fit(Image.open(path).convert("RGBA"), (width, height), method=Image.Resampling.LANCZOS)
-                st_img = st_img.filter(ImageFilter.GaussianBlur(radius=6))
-                alpha = st_img.getchannel("A").point(lambda _: 34)
+                st_img = st_img.filter(ImageFilter.GaussianBlur(radius=max(4, int(6 * s))))
+                alpha = st_img.getchannel("A").point(lambda _: 38)
                 st_img.putalpha(alpha)
                 base = Image.alpha_composite(base, st_img)
             except Exception:
@@ -1276,38 +1314,38 @@ def _draw_gradient_bg(width: int, height: int, top_rgb: tuple, bot_rgb: tuple, g
 
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     od = ImageDraw.Draw(overlay)
+    od.polygon([(0, 0), (int(width * 0.52), 0), (int(width * 0.34), height), (0, height)], fill=(*glow_rgb, 78))
+    od.polygon([(int(width * 0.56), 0), (int(width * 0.63), 0), (int(width * 0.45), height), (int(width * 0.38), height)], fill=(255, 255, 255, 18))
+    od.polygon([(int(width * 0.65), 0), (int(width * 0.675), 0), (int(width * 0.495), height), (int(width * 0.47), height)], fill=(*glow_rgb, 48))
 
-    # Diagonal broadcast light beams & glass ribbons
-    od.polygon([(0, 0), (int(width * 0.52), 0), (int(width * 0.34), height), (0, height)], fill=(*glow_rgb, 68))
-    od.polygon([(int(width * 0.56), 0), (int(width * 0.63), 0), (int(width * 0.45), height), (int(width * 0.38), height)], fill=(255, 255, 255, 16))
-    od.polygon([(int(width * 0.65), 0), (int(width * 0.675), 0), (int(width * 0.495), height), (int(width * 0.47), height)], fill=(*glow_rgb, 42))
-
-    # Top stadium floodlight radial soft glow
     glow_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     gd = ImageDraw.Draw(glow_layer)
-    gd.ellipse((-220, -260, 720, 420), fill=(*glow_rgb, 90))
-    gd.ellipse((width - 720, -260, width + 220, 420), fill=(*glow_rgb, 75))
+    gd.ellipse((int(-220 * s), int(-260 * s), int(740 * s), int(440 * s)), fill=(*glow_rgb, 105))
+    gd.ellipse((width - int(740 * s), int(-260 * s), width + int(220 * s), int(440 * s)), fill=(*glow_rgb, 88))
     if kind == "dream11":
-        # Subtle cricket pitch oval & central strip on turf backdrop
-        gd.ellipse((140, 210, width - 140, height - 90), outline=(255, 255, 255, 38), width=4)
-        gd.ellipse((460, 310, width - 460, height - 180), outline=(255, 255, 255, 28), width=3)
-        gd.rounded_rectangle((width // 2 - 42, 340, width // 2 + 42, height - 210), radius=12, fill=(214, 186, 130, 34), outline=(255, 255, 255, 40), width=2)
-    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=42 if kind != "dream11" else 6))
+        gd.ellipse((int(140 * s), int(210 * s), width - int(140 * s), height - int(90 * s)), outline=(255, 255, 255, 42), width=max(2, int(4 * s)))
+        gd.ellipse((int(460 * s), int(310 * s), width - int(460 * s), height - int(180 * s)), outline=(255, 255, 255, 30), width=max(2, int(3 * s)))
+        gd.rounded_rectangle(
+            (width // 2 - int(42 * s), int(340 * s), width // 2 + int(42 * s), height - int(210 * s)),
+            radius=int(12 * s), fill=(214, 186, 130, 38), outline=(255, 255, 255, 44), width=max(2, int(2 * s)),
+        )
+    glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=int((42 if kind != "dream11" else 6) * s)))
     base = Image.alpha_composite(base, overlay)
     base = Image.alpha_composite(base, glow_layer)
     return base
 
 
-def _draw_glass_panel(base: Image.Image, box: tuple[int, int, int, int], radius: int = 20, fill=(10, 18, 32, 205), outline=(255, 212, 110, 180), width: int = 2, top_accent=None):
+def _draw_glass_panel(base: Image.Image, box: tuple[int, int, int, int], radius: int = 20, fill=(10, 18, 32, 205), outline=(255, 212, 110, 180), width: int = 2, top_accent=None, scale: float = 1.0):
     """Draw a sleek translucent broadcast card onto an RGBA canvas."""
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
     x1, y1, x2, y2 = box
-    # Soft drop shadow
-    d.rounded_rectangle((x1 + 5, y1 + 8, x2 + 5, y2 + 8), radius=radius, fill=(0, 0, 0, 105))
+    dx, dy = int(5 * scale), int(8 * scale)
+    d.rounded_rectangle((x1 + dx, y1 + dy, x2 + dx, y2 + dy), radius=radius, fill=(0, 0, 0, 115))
     d.rounded_rectangle((x1, y1, x2, y2), radius=radius, fill=fill, outline=outline, width=width)
     if top_accent:
-        d.rounded_rectangle((x1 + 18, y1 + 2, x2 - 18, y1 + 7), radius=3, fill=top_accent)
+        inset = int(18 * scale)
+        d.rounded_rectangle((x1 + inset, y1 + max(2, int(2 * scale)), x2 - inset, y1 + max(5, int(7 * scale))), radius=max(2, int(3 * scale)), fill=top_accent)
     base.alpha_composite(overlay)
 
 
@@ -1332,7 +1370,6 @@ def _auto_build_dream11_lines(players_a_objs: list[dict], players_b_objs: list[d
     chosen, used = [], set()
 
     def pick(cat: str, limit: int):
-        # Alternate between Team A and Team B for balanced fantasy mix
         cands = sorted([x for x in pool if x["cat"] == cat and x["name"].casefold() not in used], key=lambda x: (x["rank"], x["side"]))
         for c in cands:
             if len([z for z in chosen if z["cat"] == cat]) >= limit or len(chosen) >= 11:
@@ -1344,7 +1381,6 @@ def _auto_build_dream11_lines(players_a_objs: list[dict], players_b_objs: list[d
     pick("BAT", 4)
     pick("AR", 2)
     pick("BOWL", 3)
-    # Fill any remaining slots to reach 11
     for c in sorted(pool, key=lambda x: (x["rank"], x["side"])):
         if len(chosen) >= 11:
             break
@@ -1352,7 +1388,6 @@ def _auto_build_dream11_lines(players_a_objs: list[dict], players_b_objs: list[d
             chosen.append(c)
             used.add(c["name"].casefold())
 
-    # Sort neatly by role order WK -> BAT -> AR -> BOWL
     order = {"WK": 0, "BAT": 1, "AR": 2, "BOWL": 3}
     chosen.sort(key=lambda x: (order.get(x["cat"], 9), x["side"], x["rank"]))
     lines = []
@@ -1379,55 +1414,49 @@ def _parse_form_tokens(form_text: str) -> list[str]:
 
 
 def _draw_broadcast_chrome(base: Image.Image, title: str, subtitle_pill: str, accent: tuple, gold: tuple, footer_text: str):
-    """Draw the top TV broadcast header bar, centered headline, and clean lower-third ticker."""
+    """Draw the 4K-scaled top TV broadcast header bar, centered headline, and clean lower-third ticker."""
     width, height = base.size
-    draw = ImageDraw.Draw(base)
+    s = width / 1920.0
+    sc = lambda v: int(round(v * s))
 
-    # Top broadcast bar
-    _draw_glass_panel(base, (36, 26, width - 36, 102), radius=14, fill=(6, 12, 24, 215), outline=(*gold, 140), width=2)
+    _draw_glass_panel(base, (sc(36), sc(26), width - sc(36), sc(102)), radius=sc(14), fill=(6, 12, 24, 222), outline=(*gold, 155), width=max(2, sc(2)), scale=s)
     draw = ImageDraw.Draw(base)
-    # Red/Gold PREET SPORTS live badge
-    draw.rounded_rectangle((52, 40, 315, 88), radius=10, fill=(198, 28, 46, 255))
-    draw.text((74, 50), "PREET SPORTS", font=_font(26, True), fill=(255, 255, 255))
-    draw.text((336, 51), "PRE-MATCH ANALYSIS", font=_font(24, True), fill=gold)
+    draw.rounded_rectangle((sc(52), sc(40), sc(315), sc(88)), radius=sc(10), fill=(214, 26, 48, 255))
+    draw.text((sc(74), sc(50)), "PREET SPORTS", font=_font(sc(26), True), fill=(255, 255, 255))
+    draw.text((sc(336), sc(51)), "PRE-MATCH ANALYSIS", font=_font(sc(24), True), fill=gold)
 
     if subtitle_pill:
         pill_txt = subtitle_pill.upper()[:42]
-        pf = _fit_text(draw, pill_txt, 520, 23, True, 16)
+        pf = _fit_text(draw, pill_txt, sc(520), sc(23), True, sc(16))
         pb = draw.textbbox((0, 0), pill_txt, font=pf)
-        pw = (pb[2] - pb[0]) + 44
-        draw.rounded_rectangle((width - 54 - pw, 41, width - 54, 87), radius=10, fill=(*accent, 215), outline=(*gold, 190), width=2)
-        draw.text((width - 54 - pw + 22, 51), pill_txt, font=pf, fill=(255, 255, 255))
+        pw = (pb[2] - pb[0]) + sc(44)
+        draw.rounded_rectangle((width - sc(54) - pw, sc(41), width - sc(54), sc(87)), radius=sc(10), fill=(*accent, 235), outline=(*gold, 210), width=max(2, sc(2)))
+        draw.text((width - sc(54) - pw + sc(22), sc(51)), pill_txt, font=pf, fill=(255, 255, 255))
 
-    # Centered broadcast headline with subtle drop shadow + accent underline
-    tf = _fit_text(draw, title, width - 180, 62, True, 30)
+    tf = _fit_text(draw, title, width - sc(180), sc(62), True, sc(30))
     tb = draw.textbbox((0, 0), title, font=tf)
     tx = (width - (tb[2] - tb[0])) / 2
-    ty = 122
-    draw.text((tx + 3, ty + 4), title, font=tf, fill=(0, 0, 0, 170))
+    ty = sc(122)
+    draw.text((tx + sc(3), ty + sc(4)), title, font=tf, fill=(0, 0, 0, 185))
     draw.text((tx, ty), title, font=tf, fill=gold)
-    line_w = min(tb[2] - tb[0] + 60, 620)
-    draw.rounded_rectangle(((width - line_w) / 2, ty + tb[3] + 12, (width + line_w) / 2, ty + tb[3] + 18), radius=3, fill=accent)
+    line_w = min(tb[2] - tb[0] + sc(60), sc(620))
+    draw.rounded_rectangle(((width - line_w) / 2, ty + tb[3] + sc(12), (width + line_w) / 2, ty + tb[3] + sc(18)), radius=sc(3), fill=accent)
 
-    # Clean TV lower-third ticker
-    _draw_glass_panel(base, (36, height - 74, width - 36, height - 24), radius=12, fill=(5, 10, 20, 225), outline=(*gold, 130), width=2)
+    _draw_glass_panel(base, (sc(36), height - sc(74), width - sc(36), height - sc(24)), radius=sc(12), fill=(5, 10, 20, 230), outline=(*gold, 145), width=max(2, sc(2)), scale=s)
     draw = ImageDraw.Draw(base)
-    draw.rounded_rectangle((48, height - 63, 62, height - 35), radius=4, fill=gold)
+    draw.rounded_rectangle((sc(48), height - sc(63), sc(62), height - sc(35)), radius=sc(4), fill=gold)
     ft = _clean(footer_text) or "PREET SPORTS  •  MATCH PREVIEW  •  PROBABLE XI SUBJECT TO TOSS"
-    ff = _fit_text(draw, ft, width - 160, 22, True, 15)
-    draw.text((78, height - 61), ft, font=ff, fill=(235, 240, 248))
+    ff = _fit_text(draw, ft, width - sc(160), sc(22), True, sc(15))
+    draw.text((sc(78), height - sc(61)), ft, font=ff, fill=(238, 242, 250))
 
 
-def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, portrait_cache: dict | None = None) -> Image.Image:
-    """Render one TV-broadcast-grade 16:9 pre-analysis graphic."""
-    themes = {
-        "intro": ((10, 26, 62), (4, 10, 24), (24, 104, 198), (248, 198, 72)),
-        "team_a": ((48, 10, 22), (14, 5, 10), (176, 30, 48), (252, 212, 118)),
-        "team_b": ((8, 28, 58), (5, 12, 26), (22, 102, 178), (110, 218, 255)),
-        "h2h": ((14, 24, 58), (6, 11, 26), (42, 92, 184), (250, 208, 92)),
-        "venue": ((8, 42, 42), (4, 16, 18), (20, 128, 108), (244, 214, 112)),
-        "dream11": ((8, 46, 28), (4, 18, 12), (24, 132, 74), (255, 212, 78)),
-    }
+def render_card(kind: str, data: dict, width: int = 3840, height: int = 2160, portrait_cache: dict | None = None) -> Image.Image:
+    """Render one native 4K UHD (or 1080p) YouTube TV-broadcast pre-analysis graphic."""
+    s = width / 1920.0
+    sc = lambda v: int(round(v * s))
+
+    theme_name = data.get("color_theme") or next(iter(YOUTUBE_COLOR_THEMES))
+    themes = YOUTUBE_COLOR_THEMES.get(theme_name) or next(iter(YOUTUBE_COLOR_THEMES.values()))
     top_rgb, bot_rgb, accent, gold = themes[kind]
     base = _draw_gradient_bg(width, height, top_rgb, bot_rgb, accent, kind)
 
@@ -1451,65 +1480,63 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, po
     include_portraits = data.get("include_portraits", True)
 
     if kind == "intro":
-        # Left & Right Team Hero Panels with Captain Medallions
         cap_a_name, cap_a_img = _extract_captain_portrait(data.get("players_a", ""), player_images, portrait_cache) if include_portraits else ("", None)
         cap_b_name, cap_b_img = _extract_captain_portrait(data.get("players_b", ""), player_images, portrait_cache) if include_portraits else ("", None)
 
-        left_box = (80, 235, 835, 735)
-        right_box = (1085, 235, 1840, 735)
-        _draw_glass_panel(base, left_box, radius=26, fill=(14, 24, 48, 200), outline=(252, 204, 84, 200), width=3, top_accent=(210, 44, 62, 255))
-        _draw_glass_panel(base, right_box, radius=26, fill=(12, 26, 52, 200), outline=(104, 210, 255, 200), width=3, top_accent=(32, 134, 224, 255))
+        left_box = (sc(80), sc(235), sc(835), sc(735))
+        right_box = (sc(1085), sc(235), sc(1840), sc(735))
+        _draw_glass_panel(base, left_box, radius=sc(26), fill=(12, 22, 46, 212), outline=(255, 208, 72, 215), width=max(2, sc(3)), top_accent=(226, 36, 60, 255), scale=s)
+        _draw_glass_panel(base, right_box, radius=sc(26), fill=(10, 24, 52, 212), outline=(92, 224, 255, 215), width=max(2, sc(3)), top_accent=(24, 136, 255, 255), scale=s)
         draw = ImageDraw.Draw(base)
 
         for box, tname, cname, cimg, ring_col in (
-            (left_box, team_a, cap_a_name, cap_a_img, (252, 204, 84)),
-            (right_box, team_b, cap_b_name, cap_b_img, (104, 210, 255)),
+            (left_box, team_a, cap_a_name, cap_a_img, (255, 208, 72)),
+            (right_box, team_b, cap_b_name, cap_b_img, (92, 224, 255)),
         ):
             cx = (box[0] + box[2]) // 2
-            cy = box[1] + 155
+            cy = box[1] + sc(155)
+            med_d = sc(220)
             if cimg is not None:
-                av = _make_circular_portrait(cimg, size=220, border_color=ring_col)
-                base.paste(av, (cx - 110, cy - 110), av)
+                av = _make_circular_portrait(cimg, size=med_d, border_color=ring_col, border_width=max(3, sc(4)))
+                base.paste(av, (cx - med_d // 2, cy - med_d // 2), av)
                 draw = ImageDraw.Draw(base)
             else:
-                draw.ellipse((cx - 105, cy - 105, cx + 105, cy + 105), fill=(20, 36, 68, 230), outline=ring_col, width=5)
+                r = sc(105)
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(20, 36, 68, 235), outline=ring_col, width=max(3, sc(5)))
                 abbr = "".join(w[0] for w in tname.split()[:3]).upper()[:3]
-                af = _font(72, True)
+                af = _font(sc(72), True)
                 ab = draw.textbbox((0, 0), abbr, font=af)
-                draw.text((cx - (ab[2] - ab[0]) / 2, cy - (ab[3] - ab[1]) / 2 - 8), abbr, font=af, fill="white")
+                draw.text((cx - (ab[2] - ab[0]) / 2, cy - (ab[3] - ab[1]) / 2 - sc(8)), abbr, font=af, fill="white")
 
-            # Team name centered inside panel (never clipped!)
-            tf = _fit_text(draw, tname.upper(), (box[2] - box[0]) - 64, 62, True, 28)
+            tf = _fit_text(draw, tname.upper(), (box[2] - box[0]) - sc(64), sc(62), True, sc(28))
             tb = draw.textbbox((0, 0), tname.upper(), font=tf)
-            draw.text((cx - (tb[2] - tb[0]) / 2, box[1] + 292), tname.upper(), font=tf, fill=(255, 255, 255))
+            draw.text((cx - (tb[2] - tb[0]) / 2, box[1] + sc(292)), tname.upper(), font=tf, fill=(255, 255, 255))
 
             if cname:
                 sub = f"KEY PLAYER / CAPTAIN: {cname.upper()}"
-                sf = _fit_text(draw, sub, (box[2] - box[0]) - 70, 22, True, 15)
+                sf = _fit_text(draw, sub, (box[2] - box[0]) - sc(70), sc(22), True, sc(15))
                 sb = draw.textbbox((0, 0), sub, font=sf)
-                draw.rounded_rectangle((cx - (sb[2] - sb[0]) / 2 - 18, box[1] + 382, cx + (sb[2] - sb[0]) / 2 + 18, box[1] + 422), radius=12, fill=(20, 34, 62, 255))
-                draw.text((cx - (sb[2] - sb[0]) / 2, box[1] + 389), sub, font=sf, fill=ring_col)
+                draw.rounded_rectangle((cx - (sb[2] - sb[0]) / 2 - sc(18), box[1] + sc(382), cx + (sb[2] - sb[0]) / 2 + sc(18), box[1] + sc(422)), radius=sc(12), fill=(20, 34, 62, 255))
+                draw.text((cx - (sb[2] - sb[0]) / 2, box[1] + sc(389)), sub, font=sf, fill=ring_col)
 
-        # Center VS medallion
-        vcx, vcy = width // 2, 485
-        draw.ellipse((vcx - 86, vcy - 86, vcx + 86, vcy + 86), fill=(12, 20, 38, 245), outline=gold, width=6)
-        draw.ellipse((vcx - 74, vcy - 74, vcx + 74, vcy + 74), outline=(255, 255, 255, 90), width=2)
-        vf = _font(68, True)
+        vcx, vcy = width // 2, sc(485)
+        draw.ellipse((vcx - sc(86), vcy - sc(86), vcx + sc(86), vcy + sc(86)), fill=(12, 20, 38, 248), outline=gold, width=max(4, sc(6)))
+        draw.ellipse((vcx - sc(74), vcy - sc(74), vcx + sc(74), vcy + sc(74)), outline=(255, 255, 255, 110), width=max(2, sc(2)))
+        vf = _font(sc(68), True)
         vb = draw.textbbox((0, 0), "VS", font=vf)
-        draw.text((vcx - (vb[2] - vb[0]) / 2, vcy - (vb[3] - vb[1]) / 2 - 8), "VS", font=vf, fill=gold)
+        draw.text((vcx - (vb[2] - vb[0]) / 2, vcy - (vb[3] - vb[1]) / 2 - sc(8)), "VS", font=vf, fill=gold)
 
-        # Bottom glassmorphic competition & date/venue bar (auto-fitted, zero clipping)
-        _draw_glass_panel(base, (120, 775, width - 120, 965), radius=22, fill=(8, 16, 32, 220), outline=(*gold, 175), width=2)
+        _draw_glass_panel(base, (sc(120), sc(775), width - sc(120), sc(965)), radius=sc(22), fill=(8, 16, 32, 228), outline=(*gold, 190), width=max(2, sc(2)), scale=s)
         draw = ImageDraw.Draw(base)
         comp = _clean(data.get("competition") or "INTERNATIONAL CRICKET SERIES").upper()
-        cf = _fit_text(draw, comp, width - 320, 34, True, 20)
+        cf = _fit_text(draw, comp, width - sc(320), sc(34), True, sc(20))
         cb = draw.textbbox((0, 0), comp, font=cf)
-        draw.text(((width - (cb[2] - cb[0])) / 2, 804), comp, font=cf, fill=(255, 255, 255))
+        draw.text(((width - (cb[2] - cb[0])) / 2, sc(804)), comp, font=cf, fill=(255, 255, 255))
 
         dv = _clean(data.get("date_venue") or "DATE  •  TIME  •  VENUE")
-        dvf = _fit_text(draw, dv, width - 320, 28, False, 18)
+        dvf = _fit_text(draw, dv, width - sc(320), sc(28), False, sc(18))
         dvb = draw.textbbox((0, 0), dv, font=dvf)
-        draw.text(((width - (dvb[2] - dvb[0])) / 2, 868), dv, font=dvf, fill=gold)
+        draw.text(((width - (dvb[2] - dvb[0])) / 2, sc(868)), dv, font=dvf, fill=gold)
 
     elif kind in ("team_a", "team_b"):
         players = data.get("players_a" if kind == "team_a" else "players_b", [])
@@ -1521,35 +1548,32 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, po
         shown = players[:16]
         columns = 3 if len(shown) <= 12 else 4
         rows_total = (len(shown) + columns - 1) // columns
-        margin_x = 70
-        gap_x = 24
-        gap_y = 20
-        top_y = 232
-        avail_h = (height - 102) - top_y
+        margin_x = sc(70)
+        gap_x = sc(24)
+        gap_y = sc(20)
+        top_y = sc(232)
+        avail_h = (height - sc(102)) - top_y
         card_w = (width - 2 * margin_x - gap_x * (columns - 1)) // columns
-        card_h = min(158, (avail_h - gap_y * (rows_total - 1)) // max(1, rows_total))
-        av_size = min(104, card_h - 30)
+        card_h = min(sc(158), (avail_h - gap_y * (rows_total - 1)) // max(1, rows_total))
+        av_size = min(sc(104), card_h - sc(30))
 
         for i, raw_player in enumerate(shown):
             row, col = divmod(i, columns)
             x = margin_x + col * (card_w + gap_x)
             y = top_y + row * (card_h + gap_y)
             _draw_glass_panel(
-                base, (x, y, x + card_w, y + card_h), radius=18,
-                fill=(10, 18, 30, 218), outline=(*gold, 170), width=2, top_accent=(*accent, 235),
+                base, (x, y, x + card_w, y + card_h), radius=sc(18),
+                fill=(10, 18, 30, 224), outline=(*gold, 185), width=max(2, sc(2)), top_accent=(*accent, 245), scale=s,
             )
             draw = ImageDraw.Draw(base)
 
-            # Parse (C) / (WK) badges cleanly out of name
             is_cap = bool(re.search(r"\bC\b", raw_player) and "(" in raw_player)
             is_wk = bool(re.search(r"\bWK\b", raw_player, re.I))
             clean_name = re.sub(r"\s*\([^)]*\)", "", _clean(raw_player)).strip() or _clean(raw_player)
             norm_k = _normalize_player_key(raw_player)
             role_txt = (player_roles.get(norm_k) or "").upper()
 
-            # Squad number pill in top-right
-            num_txt = f"{i + 1:02d}"
-            draw.text((x + card_w - 46, y + 14), num_txt, font=_font(18, True), fill=(*gold, 190))
+            draw.text((x + card_w - sc(46), y + sc(14)), f"{i + 1:02d}", font=_font(sc(18), True), fill=(*gold, 210))
 
             portrait_img = None
             if include_portraits and player_images:
@@ -1558,245 +1582,233 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, po
                     portrait_img = _fetch_portrait_image(img_url, cache=portrait_cache)
 
             if portrait_img is not None:
-                avatar = _make_circular_portrait(portrait_img, size=av_size, border_color=gold)
-                base.paste(avatar, (x + 16, y + (card_h - av_size) // 2 + 2), avatar)
+                avatar = _make_circular_portrait(portrait_img, size=av_size, border_color=gold, border_width=max(2, sc(3)))
+                base.paste(avatar, (x + sc(16), y + (card_h - av_size) // 2 + sc(2)), avatar)
                 draw = ImageDraw.Draw(base)
-                text_left = x + 28 + av_size
-                text_max_w = card_w - av_size - 72
+                text_left = x + sc(28) + av_size
+                text_max_w = card_w - av_size - sc(72)
             else:
-                text_left = x + 24
-                text_max_w = card_w - 72
+                text_left = x + sc(24)
+                text_max_w = card_w - sc(72)
 
-            nf = _fit_text(draw, clean_name, text_max_w, 29, True, 18)
-            name_y = y + (34 if role_txt or is_cap or is_wk else (card_h - 32) // 2)
+            nf = _fit_text(draw, clean_name, text_max_w, sc(29), True, sc(18))
+            name_y = y + (sc(34) if role_txt or is_cap or is_wk else (card_h - sc(32)) // 2)
             draw.text((text_left, name_y), clean_name, font=nf, fill=(255, 255, 255))
 
             badge_x = text_left
-            badge_y = name_y + 42
+            badge_y = name_y + sc(42)
             if is_cap:
-                draw.rounded_rectangle((badge_x, badge_y, badge_x + 42, badge_y + 26), radius=6, fill=(246, 192, 54, 255))
-                draw.text((badge_x + 13, badge_y + 3), "C", font=_font(17, True), fill=(15, 18, 26))
-                badge_x += 50
+                draw.rounded_rectangle((badge_x, badge_y, badge_x + sc(42), badge_y + sc(26)), radius=sc(6), fill=(255, 204, 54, 255))
+                draw.text((badge_x + sc(13), badge_y + sc(3)), "C", font=_font(sc(17), True), fill=(15, 18, 26))
+                badge_x += sc(50)
             if is_wk:
-                draw.rounded_rectangle((badge_x, badge_y, badge_x + 52, badge_y + 26), radius=6, fill=(72, 206, 255, 255))
-                draw.text((badge_x + 10, badge_y + 3), "WK", font=_font(17, True), fill=(10, 18, 28))
-                badge_x += 60
+                draw.rounded_rectangle((badge_x, badge_y, badge_x + sc(52), badge_y + sc(26)), radius=sc(6), fill=(72, 218, 255, 255))
+                draw.text((badge_x + sc(10), badge_y + sc(3)), "WK", font=_font(sc(17), True), fill=(10, 18, 28))
+                badge_x += sc(60)
             if role_txt:
-                rf = _fit_text(draw, role_txt, (x + card_w - 16) - badge_x, 18, True, 13)
-                draw.text((badge_x, badge_y + 4), role_txt, font=rf, fill=(190, 212, 232))
+                rf = _fit_text(draw, role_txt, (x + card_w - sc(16)) - badge_x, sc(18), True, sc(13))
+                draw.text((badge_x, badge_y + sc(4)), role_txt, font=rf, fill=(198, 218, 238))
 
     elif kind == "h2h":
         label_txt = _clean(data.get("h2h_label") or "LAST 10 MEETINGS").upper()
-        lf = _font(26, True)
+        lf = _font(sc(26), True)
         lb = draw.textbbox((0, 0), label_txt, font=lf)
-        lw = (lb[2] - lb[0]) + 56
-        draw.rounded_rectangle(((width - lw) / 2, 224, (width + lw) / 2, 274), radius=24, fill=(14, 28, 56, 255), outline=(*gold, 190), width=2)
-        draw.text(((width - (lb[2] - lb[0])) / 2, 235), label_txt, font=lf, fill=gold)
+        lw = (lb[2] - lb[0]) + sc(56)
+        draw.rounded_rectangle(((width - lw) / 2, sc(224), (width + lw) / 2, sc(274)), radius=sc(24), fill=(14, 28, 56, 255), outline=(*gold, 210), width=max(2, sc(2)))
+        draw.text(((width - (lb[2] - lb[0])) / 2, sc(235)), label_txt, font=lf, fill=gold)
 
-        # Parse numeric H2H score for visual win-ratio bar
         raw_score = _clean(data.get("h2h_score") or "— - —")
         nums = re.findall(r"\d+", raw_score)
         s_a = int(nums[0]) if len(nums) >= 2 else None
         s_b = int(nums[1]) if len(nums) >= 2 else None
 
-        # Main H2H Scoreboard Container
-        _draw_glass_panel(base, (120, 300, width - 120, 620), radius=26, fill=(10, 18, 36, 215), outline=(*gold, 175), width=2)
+        _draw_glass_panel(base, (sc(120), sc(300), width - sc(120), sc(620)), radius=sc(26), fill=(10, 18, 36, 222), outline=(*gold, 190), width=max(2, sc(2)), scale=s)
         draw = ImageDraw.Draw(base)
 
-        # Left Team Score & Right Team Score
-        left_cx, right_cx = 470, width - 470
+        left_cx, right_cx = sc(470), width - sc(470)
         for cx, tname, score_val, col in (
-            (left_cx, team_a.upper(), str(s_a) if s_a is not None else raw_score, (252, 198, 72)),
-            (right_cx, team_b.upper(), str(s_b) if s_b is not None else "", (96, 212, 255)),
+            (left_cx, team_a.upper(), str(s_a) if s_a is not None else raw_score, (255, 206, 68)),
+            (right_cx, team_b.upper(), str(s_b) if s_b is not None else "", (88, 220, 255)),
         ):
-            tnf = _fit_text(draw, tname, 520, 44, True, 24)
+            tnf = _fit_text(draw, tname, sc(520), sc(44), True, sc(24))
             tnb = draw.textbbox((0, 0), tname, font=tnf)
-            draw.text((cx - (tnb[2] - tnb[0]) / 2, 332), tname, font=tnf, fill=(255, 255, 255))
+            draw.text((cx - (tnb[2] - tnb[0]) / 2, sc(332)), tname, font=tnf, fill=(255, 255, 255))
             if score_val:
-                sf = _font(132, True)
+                sf = _font(sc(132), True)
                 sb = draw.textbbox((0, 0), score_val, font=sf)
-                draw.text((cx - (sb[2] - sb[0]) / 2, 386), score_val, font=sf, fill=col)
+                draw.text((cx - (sb[2] - sb[0]) / 2, sc(386)), score_val, font=sf, fill=col)
 
-        # Center divider "WINS"
-        draw.line((width // 2, 330, width // 2, 510), fill=(255, 255, 255, 65), width=3)
-        wf = _font(28, True)
+        draw.line((width // 2, sc(330), width // 2, sc(510)), fill=(255, 255, 255, 75), width=max(2, sc(3)))
+        wf = _font(sc(28), True)
         wb = draw.textbbox((0, 0), "H2H WINS", font=wf)
-        draw.rounded_rectangle((width // 2 - 96, 420, width // 2 + 96, 468), radius=12, fill=(18, 32, 62, 245), outline=gold, width=2)
-        draw.text((width // 2 - (wb[2] - wb[0]) / 2, 429), "H2H WINS", font=wf, fill=gold)
+        draw.rounded_rectangle((width // 2 - sc(96), sc(420), width // 2 + sc(96), sc(468)), radius=sc(12), fill=(18, 32, 62, 248), outline=gold, width=max(2, sc(2)))
+        draw.text((width // 2 - (wb[2] - wb[0]) / 2, sc(429)), "H2H WINS", font=wf, fill=gold)
 
-        # Horizontal Win-Ratio Split Bar
-        bar_x1, bar_x2, bar_y = 200, width - 200, 555
+        bar_x1, bar_x2, bar_y = sc(200), width - sc(200), sc(555)
         bar_w = bar_x2 - bar_x1
-        draw.rounded_rectangle((bar_x1, bar_y, bar_x2, bar_y + 28), radius=14, fill=(25, 36, 58, 255))
+        draw.rounded_rectangle((bar_x1, bar_y, bar_x2, bar_y + sc(28)), radius=sc(14), fill=(25, 36, 58, 255))
         if s_a is not None and s_b is not None and (s_a + s_b) > 0:
             ratio_a = s_a / (s_a + s_b)
-            split_x = bar_x1 + max(40, min(bar_w - 40, int(bar_w * ratio_a)))
-            draw.rounded_rectangle((bar_x1, bar_y, split_x, bar_y + 28), radius=14, fill=(238, 178, 46, 255))
-            draw.rounded_rectangle((split_x + 4, bar_y, bar_x2, bar_y + 28), radius=14, fill=(56, 178, 242, 255))
+            split_x = bar_x1 + max(sc(40), min(bar_w - sc(40), int(bar_w * ratio_a)))
+            draw.rounded_rectangle((bar_x1, bar_y, split_x, bar_y + sc(28)), radius=sc(14), fill=(250, 192, 46, 255))
+            draw.rounded_rectangle((split_x + sc(4), bar_y, bar_x2, bar_y + sc(28)), radius=sc(14), fill=(48, 192, 255, 255))
             pct_a = f"{round(ratio_a * 100)}%"
             pct_b = f"{100 - round(ratio_a * 100)}%"
-            draw.text((bar_x1 + 14, bar_y + 3), pct_a, font=_font(19, True), fill=(12, 16, 26))
-            pb_box = draw.textbbox((0, 0), pct_b, font=_font(19, True))
-            draw.text((bar_x2 - (pb_box[2] - pb_box[0]) - 14, bar_y + 3), pct_b, font=_font(19, True), fill=(10, 18, 28))
+            draw.text((bar_x1 + sc(14), bar_y + sc(3)), pct_a, font=_font(sc(19), True), fill=(12, 16, 26))
+            pb_box = draw.textbbox((0, 0), pct_b, font=_font(sc(19), True))
+            draw.text((bar_x2 - (pb_box[2] - pb_box[0]) - sc(14), bar_y + sc(3)), pct_b, font=_font(sc(19), True), fill=(10, 18, 28))
 
-        # Recent Form Cards with Color-Coded W/L Badges
         form_boxes = [
-            ((120, 650, width // 2 - 22, 875), f"{team_a.upper()}  •  LAST 5 FORM", data.get("form_a", ""), (252, 198, 72)),
-            ((width // 2 + 22, 650, width - 120, 875), f"{team_b.upper()}  •  LAST 5 FORM", data.get("form_b", ""), (96, 212, 255)),
+            ((sc(120), sc(650), width // 2 - sc(22), sc(875)), f"{team_a.upper()}  •  LAST 5 FORM", data.get("form_a", ""), (255, 206, 68)),
+            ((width // 2 + sc(22), sc(650), width - sc(120), sc(875)), f"{team_b.upper()}  •  LAST 5 FORM", data.get("form_b", ""), (88, 220, 255)),
         ]
         for box, heading, form_str, col in form_boxes:
-            _draw_glass_panel(base, box, radius=22, fill=(10, 18, 36, 215), outline=(*col, 165), width=2)
+            _draw_glass_panel(base, box, radius=sc(22), fill=(10, 18, 36, 222), outline=(*col, 180), width=max(2, sc(2)), scale=s)
             draw = ImageDraw.Draw(base)
-            hf = _fit_text(draw, heading, (box[2] - box[0]) - 50, 26, True, 18)
-            draw.text((box[0] + 32, box[1] + 24), heading, font=hf, fill=col)
+            hf = _fit_text(draw, heading, (box[2] - box[0]) - sc(50), sc(26), True, sc(18))
+            draw.text((box[0] + sc(32), box[1] + sc(24)), heading, font=hf, fill=col)
             tokens = _parse_form_tokens(form_str)
             if tokens:
-                pill_d = 82
-                gap = 28
+                pill_d = sc(82)
+                gap = sc(28)
                 total_w = len(tokens) * pill_d + (len(tokens) - 1) * gap
                 start_x = (box[0] + box[2] - total_w) // 2
-                py = box[1] + 95
+                py = box[1] + sc(95)
                 for idx, tok in enumerate(tokens):
                     px = start_x + idx * (pill_d + gap)
                     if tok == "W":
-                        bg_c = (24, 168, 88, 255)
+                        bg_c = (22, 182, 92, 255)
                     elif tok == "L":
-                        bg_c = (206, 44, 58, 255)
+                        bg_c = (224, 42, 58, 255)
                     else:
-                        bg_c = (212, 152, 34, 255)
-                    draw.ellipse((px, py, px + pill_d, py + pill_d), fill=bg_c, outline=(255, 255, 255, 210), width=3)
-                    tf = _font(38, True)
+                        bg_c = (224, 158, 32, 255)
+                    draw.ellipse((px, py, px + pill_d, py + pill_d), fill=bg_c, outline=(255, 255, 255, 225), width=max(2, sc(3)))
+                    tf = _font(sc(38), True)
                     tb = draw.textbbox((0, 0), tok, font=tf)
-                    draw.text((px + (pill_d - (tb[2] - tb[0])) / 2, py + (pill_d - (tb[3] - tb[1])) / 2 - 4), tok, font=tf, fill=(255, 255, 255))
+                    draw.text((px + (pill_d - (tb[2] - tb[0])) / 2, py + (pill_d - (tb[3] - tb[1])) / 2 - sc(4)), tok, font=tf, fill=(255, 255, 255))
             else:
-                draw.text((box[0] + 32, box[1] + 115), _clean(form_str) or "Recent form not supplied", font=_font(28, True), fill=(210, 220, 232))
+                draw.text((box[0] + sc(32), box[1] + sc(115)), _clean(form_str) or "Recent form not supplied", font=_font(sc(28), True), fill=(210, 220, 232))
 
         note_txt = _clean(data.get("h2h_note") or "")
         if note_txt:
-            _draw_glass_panel(base, (120, 902, width - 120, 970), radius=14, fill=(10, 20, 40, 205), outline=(*gold, 135), width=2)
+            _draw_glass_panel(base, (sc(120), sc(902), width - sc(120), sc(970)), radius=sc(14), fill=(10, 20, 40, 215), outline=(*gold, 150), width=max(2, sc(2)), scale=s)
             draw = ImageDraw.Draw(base)
-            nf = _fit_text(draw, note_txt, width - 300, 26, True, 18)
+            nf = _fit_text(draw, note_txt, width - sc(300), sc(26), True, sc(18))
             nb = draw.textbbox((0, 0), note_txt, font=nf)
-            draw.text(((width - (nb[2] - nb[0])) / 2, 920), note_txt, font=nf, fill=gold)
+            draw.text(((width - (nb[2] - nb[0])) / 2, sc(920)), note_txt, font=nf, fill=gold)
 
     elif kind == "venue":
-        # Full-width Venue Hero Banner (never overflows!)
-        _draw_glass_panel(base, (90, 232, width - 90, 382), radius=22, fill=(8, 26, 30, 220), outline=(*gold, 185), width=2, top_accent=(*accent, 240))
+        _draw_glass_panel(base, (sc(90), sc(232), width - sc(90), sc(382)), radius=sc(22), fill=(8, 26, 30, 226), outline=(*gold, 200), width=max(2, sc(2)), top_accent=(*accent, 245), scale=s)
         draw = ImageDraw.Draw(base)
-        draw.text((128, 252), "MATCH VENUE / GROUND", font=_font(22, True), fill=gold)
+        draw.text((sc(128), sc(252)), "MATCH VENUE / GROUND", font=_font(sc(22), True), fill=gold)
         ground_txt = _clean(data.get("ground") or "Venue details not supplied")
-        gf = _fit_text(draw, ground_txt, width - 256, 44, True, 24)
-        draw.text((128, 294), ground_txt, font=gf, fill=(255, 255, 255))
+        gf = _fit_text(draw, ground_txt, width - sc(256), sc(44), True, sc(24))
+        draw.text((sc(128), sc(294)), ground_txt, font=gf, fill=(255, 255, 255))
 
-        # Middle Row: Avg 1st Innings Gauge (Left) + Toss / Chase Split Bars (Right)
-        left_mid = (90, 410, 935, 675)
-        right_mid = (985, 410, width - 90, 675)
-        _draw_glass_panel(base, left_mid, radius=22, fill=(8, 26, 30, 218), outline=(*gold, 165), width=2)
-        _draw_glass_panel(base, right_mid, radius=22, fill=(8, 26, 30, 218), outline=(104, 218, 255, 165), width=2)
+        left_mid = (sc(90), sc(410), sc(935), sc(675))
+        right_mid = (sc(985), sc(410), width - sc(90), sc(675))
+        _draw_glass_panel(base, left_mid, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 180), width=max(2, sc(2)), scale=s)
+        _draw_glass_panel(base, right_mid, radius=sc(22), fill=(8, 26, 30, 224), outline=(92, 224, 255, 180), width=max(2, sc(2)), scale=s)
         draw = ImageDraw.Draw(base)
 
-        # Avg 1st Innings
-        draw.text((128, 434), "AVERAGE 1ST INNINGS SCORE", font=_font(24, True), fill=gold)
+        draw.text((sc(128), sc(434)), "AVERAGE 1ST INNINGS SCORE", font=_font(sc(24), True), fill=gold)
         avg_raw = _clean(data.get("avg_score") or "—")
-        draw.text((128, 474), avg_raw, font=_font(96, True), fill=(255, 255, 255))
+        draw.text((sc(128), sc(474)), avg_raw, font=_font(sc(96), True), fill=(255, 255, 255))
         avg_num_m = re.search(r"\d+", avg_raw)
         if avg_num_m:
             avg_val = int(avg_num_m.group(0))
             fill_ratio = max(0.15, min(1.0, avg_val / 350.0))
-            draw.rounded_rectangle((128, 606, 895, 632), radius=13, fill=(18, 44, 48, 255))
-            draw.rounded_rectangle((128, 606, 128 + int(767 * fill_ratio), 632), radius=13, fill=(244, 196, 68, 255))
+            draw.rounded_rectangle((sc(128), sc(606), sc(895), sc(632)), radius=sc(13), fill=(18, 44, 48, 255))
+            draw.rounded_rectangle((sc(128), sc(606), sc(128) + int(sc(767) * fill_ratio), sc(632)), radius=sc(13), fill=(252, 202, 64, 255))
             label_tag = "HIGH-SCORING" if avg_val >= 280 else ("BALANCED SURFACE" if avg_val >= 220 else "BOWLER-FRIENDLY")
-            draw.rounded_rectangle((560, 495, 895, 545), radius=12, fill=(28, 42, 34, 255), outline=gold, width=2)
-            ltf = _fit_text(draw, label_tag, 310, 22, True, 16)
+            draw.rounded_rectangle((sc(560), sc(495), sc(895), sc(545)), radius=sc(12), fill=(28, 42, 34, 255), outline=gold, width=max(2, sc(2)))
+            ltf = _fit_text(draw, label_tag, sc(310), sc(22), True, sc(16))
             ltb = draw.textbbox((0, 0), label_tag, font=ltf)
-            draw.text((560 + (335 - (ltb[2] - ltb[0])) / 2, 508), label_tag, font=ltf, fill=gold)
+            draw.text((sc(560) + (sc(335) - (ltb[2] - ltb[0])) / 2, sc(508)), label_tag, font=ltf, fill=gold)
 
-        # Toss / Chase Visual Progress Bars
-        draw.text((1023, 434), "TOSS & CHASE WIN TREND", font=_font(24, True), fill=(104, 218, 255))
+        draw.text((sc(1023), sc(434)), "TOSS & CHASE WIN TREND", font=_font(sc(24), True), fill=(92, 224, 255))
         toss_raw = _clean(data.get("toss_note") or "")
         bat_m = re.search(r"bat\s*first\s*(\d+)%", toss_raw, re.I)
         bowl_m = re.search(r"bowl\s*first\s*(\d+)%", toss_raw, re.I)
         if bat_m or bowl_m:
             bat_p = int(bat_m.group(1)) if bat_m else 0
             bowl_p = int(bowl_m.group(1)) if bowl_m else 0
-            for idx, (lbl, pct, col) in enumerate((("BAT FIRST WIN %", bat_p, (246, 196, 64)), ("BOWL FIRST / CHASE WIN %", bowl_p, (72, 210, 255)))):
-                by = 492 + idx * 82
-                draw.text((1023, by), lbl, font=_font(21, True), fill=(220, 232, 238))
+            for idx, (lbl, pct, col) in enumerate((("BAT FIRST WIN %", bat_p, (252, 202, 64)), ("BOWL FIRST / CHASE WIN %", bowl_p, (68, 218, 255)))):
+                by = sc(492 + idx * 82)
+                draw.text((sc(1023), by), lbl, font=_font(sc(21), True), fill=(224, 236, 242))
                 pct_s = f"{pct}%"
-                pb = draw.textbbox((0, 0), pct_s, font=_font(24, True))
-                draw.text((width - 128 - (pb[2] - pb[0]), by - 2), pct_s, font=_font(24, True), fill=col)
-                draw.rounded_rectangle((1023, by + 32, width - 128, by + 56), radius=12, fill=(18, 44, 48, 255))
-                bw = max(24, int((width - 128 - 1023) * min(100, pct) / 100.0))
-                draw.rounded_rectangle((1023, by + 32, 1023 + bw, by + 56), radius=12, fill=col)
+                pb = draw.textbbox((0, 0), pct_s, font=_font(sc(24), True))
+                draw.text((width - sc(128) - (pb[2] - pb[0]), by - sc(2)), pct_s, font=_font(sc(24), True), fill=col)
+                draw.rounded_rectangle((sc(1023), by + sc(32), width - sc(128), by + sc(56)), radius=sc(12), fill=(18, 44, 48, 255))
+                bw = max(sc(24), int((width - sc(128) - sc(1023)) * min(100, pct) / 100.0))
+                draw.rounded_rectangle((sc(1023), by + sc(32), sc(1023) + bw, by + sc(56)), radius=sc(12), fill=col)
         else:
-            tf = _fit_text(draw, toss_raw or "Toss trend not supplied", 760, 32, True, 20)
-            draw.text((1023, 520), toss_raw or "Toss trend not supplied", font=tf, fill=(255, 255, 255))
+            tf = _fit_text(draw, toss_raw or "Toss trend not supplied", sc(760), sc(32), True, sc(20))
+            draw.text((sc(1023), sc(520)), toss_raw or "Toss trend not supplied", font=tf, fill=(255, 255, 255))
 
-        # Bottom Row: Pace vs Spin Split (Left) + Pitch Report & Conditions (Right)
-        left_bot = (90, 703, 935, 965)
-        right_bot = (985, 703, width - 90, 965)
-        _draw_glass_panel(base, left_bot, radius=22, fill=(8, 26, 30, 218), outline=(*gold, 155), width=2)
-        _draw_glass_panel(base, right_bot, radius=22, fill=(8, 26, 30, 218), outline=(*gold, 155), width=2)
+        left_bot = (sc(90), sc(703), sc(935), sc(965))
+        right_bot = (sc(985), sc(703), width - sc(90), sc(965))
+        _draw_glass_panel(base, left_bot, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 170), width=max(2, sc(2)), scale=s)
+        _draw_glass_panel(base, right_bot, radius=sc(22), fill=(8, 26, 30, 224), outline=(*gold, 170), width=max(2, sc(2)), scale=s)
         draw = ImageDraw.Draw(base)
 
         pace_raw = _clean(data.get("pace_wkts") or "")
         spin_raw = _clean(data.get("spin_wkts") or "")
-        draw.text((128, 728), "PACE VS SPIN WICKET SPLIT", font=_font(24, True), fill=gold)
+        draw.text((sc(128), sc(728)), "PACE VS SPIN WICKET SPLIT", font=_font(sc(24), True), fill=gold)
         p_num = re.search(r"\d+", pace_raw)
         s_num = re.search(r"\d+", spin_raw)
         if p_num and s_num and (int(p_num.group(0)) + int(s_num.group(0))) > 0:
             pv, sv = int(p_num.group(0)), int(s_num.group(0))
             pr = pv / (pv + sv)
-            draw.text((128, 774), f"PACE: {pace_raw}", font=_font(38, True), fill=(252, 198, 72))
+            draw.text((sc(128), sc(774)), f"PACE: {pace_raw}", font=_font(sc(38), True), fill=(255, 206, 68))
             st_lbl = f"SPIN: {spin_raw}"
-            sb = draw.textbbox((0, 0), st_lbl, font=_font(38, True))
-            draw.text((895 - (sb[2] - sb[0]), 774), st_lbl, font=_font(38, True), fill=(96, 212, 255))
-            draw.rounded_rectangle((128, 845, 895, 877), radius=16, fill=(18, 44, 48, 255))
-            sx = 128 + max(30, min(737, int(767 * pr)))
-            draw.rounded_rectangle((128, 845, sx, 877), radius=16, fill=(246, 196, 64, 255))
-            draw.rounded_rectangle((sx + 4, 845, 895, 877), radius=16, fill=(72, 210, 255, 255))
+            sb = draw.textbbox((0, 0), st_lbl, font=_font(sc(38), True))
+            draw.text((sc(895) - (sb[2] - sb[0]), sc(774)), st_lbl, font=_font(sc(38), True), fill=(88, 220, 255))
+            draw.rounded_rectangle((sc(128), sc(845), sc(895), sc(877)), radius=sc(16), fill=(18, 44, 48, 255))
+            sx = sc(128) + max(sc(30), min(sc(737), int(sc(767) * pr)))
+            draw.rounded_rectangle((sc(128), sc(845), sx, sc(877)), radius=sc(16), fill=(252, 202, 64, 255))
+            draw.rounded_rectangle((sx + sc(4), sc(845), sc(895), sc(877)), radius=sc(16), fill=(68, 218, 255, 255))
         else:
             fallback_insight = "Prefer chasing captain & death-over pacers if bowling first dominates." if (bowl_m and bat_m and int(bowl_m.group(1)) > int(bat_m.group(1))) else "Balanced pace & spin attack recommended; confirm pitch strip at toss."
-            pf = _font(26, False)
-            for idx, line in enumerate(_wrap_text(draw, fallback_insight, pf, 760, max_lines=3)):
-                draw.text((128, 784 + idx * 42), line, font=pf, fill=(224, 236, 238))
+            pf = _font(sc(26), False)
+            for idx, line in enumerate(_wrap_text(draw, fallback_insight, pf, sc(760), max_lines=3)):
+                draw.text((sc(128), sc(784 + idx * 42)), line, font=pf, fill=(228, 240, 242))
 
-        draw.text((1023, 728), "PITCH REPORT & KEY INSIGHT", font=_font(24, True), fill=gold)
+        draw.text((sc(1023), sc(728)), "PITCH REPORT & KEY INSIGHT", font=_font(sc(24), True), fill=gold)
         pitch_txt = _clean(data.get("pitch_note") or "")
         if not pitch_txt:
             pitch_txt = "Expect good batting value early; check dew factor and final pitch report at toss."
-        ptf = _font(27, False)
-        for idx, line in enumerate(_wrap_text(draw, pitch_txt, ptf, 760, max_lines=3)):
-            draw.text((1023, 784 + idx * 42), line, font=ptf, fill=(255, 255, 255))
+        ptf = _font(sc(27), False)
+        for idx, line in enumerate(_wrap_text(draw, pitch_txt, ptf, sc(760), max_lines=3)):
+            draw.text((sc(1023), sc(784 + idx * 42)), line, font=ptf, fill=(255, 255, 255))
 
     elif kind == "dream11":
         players = data.get("dream11_players", [])
         if isinstance(players, str):
             players = [x.strip() for x in players.splitlines() if x.strip()]
         if not players:
-            # Auto-suggest from Team A & B squads if user hasn't typed a Dream11 XI yet
             players = _auto_build_dream11_lines(data.get("players_a_objs") or [], data.get("players_b_objs") or [])
         if not players:
             players = ["Use 'Auto-fill balanced Dream11 XI' in Section 6 to populate 11 picks"]
 
         role_colors = {
-            "WK": (72, 206, 255),
-            "BAT": (250, 204, 72),
-            "AR": (255, 148, 66),
-            "BOWL": (182, 132, 255),
+            "WK": (68, 218, 255),
+            "BAT": (255, 208, 68),
+            "AR": (255, 152, 62),
+            "BOWL": (188, 136, 255),
         }
         shown = players[:12]
         columns = 3
         rows_total = (len(shown) + columns - 1) // columns
-        margin_x = 84
-        gap_x = 28
-        gap_y = 22
-        top_y = 236
-        note_h = 76 if _clean(data.get("prediction_note") or "") else 0
-        avail_h = (height - 102 - note_h) - top_y
+        margin_x = sc(84)
+        gap_x = sc(28)
+        gap_y = sc(22)
+        top_y = sc(236)
+        note_h = sc(76) if _clean(data.get("prediction_note") or "") else 0
+        avail_h = (height - sc(102) - note_h) - top_y
         card_w = (width - 2 * margin_x - gap_x * (columns - 1)) // columns
-        card_h = min(156, (avail_h - gap_y * (rows_total - 1)) // max(1, rows_total))
-        av_size = min(104, card_h - 28)
+        card_h = min(sc(156), (avail_h - gap_y * (rows_total - 1)) // max(1, rows_total))
+        av_size = min(sc(104), card_h - sc(28))
 
         for i, raw_line in enumerate(shown):
             row, col = divmod(i, columns)
@@ -1814,9 +1826,9 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, po
             r_col = role_colors.get(role_tag, gold)
 
             _draw_glass_panel(
-                base, (x, y, x + card_w, y + card_h), radius=20,
-                fill=(8, 24, 18, 224), outline=(*(gold if is_c else r_col), 215), width=3 if (is_c or is_vc) else 2,
-                top_accent=(*r_col, 240),
+                base, (x, y, x + card_w, y + card_h), radius=sc(20),
+                fill=(8, 24, 18, 228), outline=(*(gold if is_c else r_col), 225), width=max(2, sc(3 if (is_c or is_vc) else 2)),
+                top_accent=(*r_col, 245), scale=s,
             )
             draw = ImageDraw.Draw(base)
 
@@ -1827,48 +1839,48 @@ def render_card(kind: str, data: dict, width: int = 1920, height: int = 1080, po
                     portrait_img = _fetch_portrait_image(img_url, cache=portrait_cache)
 
             if portrait_img is not None:
-                avatar = _make_circular_portrait(portrait_img, size=av_size, border_color=gold if is_c else r_col)
-                base.paste(avatar, (x + 18, y + (card_h - av_size) // 2 + 2), avatar)
+                avatar = _make_circular_portrait(portrait_img, size=av_size, border_color=gold if is_c else r_col, border_width=max(2, sc(3)))
+                base.paste(avatar, (x + sc(18), y + (card_h - av_size) // 2 + sc(2)), avatar)
                 draw = ImageDraw.Draw(base)
-                text_left = x + 32 + av_size
-                text_max_w = card_w - av_size - 115
+                text_left = x + sc(32) + av_size
+                text_max_w = card_w - av_size - sc(115)
             else:
-                text_left = x + 26
-                text_max_w = card_w - 115
+                text_left = x + sc(26)
+                text_max_w = card_w - sc(115)
 
             if role_tag:
-                draw.rounded_rectangle((text_left, y + 24, text_left + 74, y + 52), radius=8, fill=(*r_col, 255))
-                rf = _font(18, True)
+                draw.rounded_rectangle((text_left, y + sc(24), text_left + sc(74), y + sc(52)), radius=sc(8), fill=(*r_col, 255))
+                rf = _font(sc(18), True)
                 rb = draw.textbbox((0, 0), role_tag, font=rf)
-                draw.text((text_left + (74 - (rb[2] - rb[0])) / 2, y + 28), role_tag, font=rf, fill=(10, 18, 22))
-                name_y = y + 66
+                draw.text((text_left + (sc(74) - (rb[2] - rb[0])) / 2, y + sc(28)), role_tag, font=rf, fill=(10, 18, 22))
+                name_y = y + sc(66)
             else:
-                name_y = y + (card_h - 34) // 2
+                name_y = y + (card_h - sc(34)) // 2
 
-            nf = _fit_text(draw, clean_name, text_max_w, 30, True, 18)
+            nf = _fit_text(draw, clean_name, text_max_w, sc(30), True, sc(18))
             draw.text((text_left, name_y), clean_name, font=nf, fill=(255, 255, 255))
 
-            # Captain (2x) / Vice-Captain (1.5x) medallion badge
             if is_c or is_vc:
-                badge_col = (252, 198, 52, 255) if is_c else (210, 222, 236, 255)
+                badge_col = (255, 204, 52, 255) if is_c else (216, 228, 242, 255)
                 badge_lbl = "C" if is_c else "VC"
                 mult_lbl = "2x" if is_c else "1.5x"
-                bx, by = x + card_w - 74, y + (card_h - 58) // 2
-                draw.ellipse((bx, by, bx + 58, by + 58), fill=badge_col, outline=(255, 255, 255), width=2)
-                bf = _font(24 if is_c else 20, True)
+                bd = sc(58)
+                bx, by = x + card_w - sc(74), y + (card_h - bd) // 2
+                draw.ellipse((bx, by, bx + bd, by + bd), fill=badge_col, outline=(255, 255, 255), width=max(2, sc(2)))
+                bf = _font(sc(24 if is_c else 20), True)
                 bb = draw.textbbox((0, 0), badge_lbl, font=bf)
-                draw.text((bx + (58 - (bb[2] - bb[0])) / 2, by + 8), badge_lbl, font=bf, fill=(14, 18, 24))
-                mf = _font(13, True)
+                draw.text((bx + (bd - (bb[2] - bb[0])) / 2, by + sc(8)), badge_lbl, font=bf, fill=(14, 18, 24))
+                mf = _font(sc(13), True)
                 mb = draw.textbbox((0, 0), mult_lbl, font=mf)
-                draw.text((bx + (58 - (mb[2] - mb[0])) / 2, by + 36), mult_lbl, font=mf, fill=(14, 18, 24))
+                draw.text((bx + (bd - (mb[2] - mb[0])) / 2, by + sc(36)), mult_lbl, font=mf, fill=(14, 18, 24))
 
         pred_note = _clean(data.get("prediction_note") or "")
         if pred_note:
-            _draw_glass_panel(base, (84, height - 156, width - 84, height - 92), radius=14, fill=(6, 20, 15, 220), outline=(*gold, 165), width=2)
+            _draw_glass_panel(base, (sc(84), height - sc(156), width - sc(84), height - sc(92)), radius=sc(14), fill=(6, 20, 15, 226), outline=(*gold, 180), width=max(2, sc(2)), scale=s)
             draw = ImageDraw.Draw(base)
-            pf = _fit_text(draw, pred_note, width - 240, 25, True, 17)
+            pf = _fit_text(draw, pred_note, width - sc(240), sc(25), True, sc(17))
             pb = draw.textbbox((0, 0), pred_note, font=pf)
-            draw.text(((width - (pb[2] - pb[0])) / 2, height - 138), pred_note, font=pf, fill=gold)
+            draw.text(((width - (pb[2] - pb[0])) / 2, height - sc(138)), pred_note, font=pf, fill=gold)
 
     return base.convert("RGB")
 
@@ -2036,13 +2048,28 @@ def show_match_preview_module():
         "source_flag": f"CREX + CRICBUZZ HTML FETCHED: {bundle.get('sources_ok',0)}/2  |  VERIFY XI / VENUE DATA BEFORE PUBLISHING",
     }
     st.divider()
-    st.subheader("7. Generate the six-slide graphics")
+    st.subheader("7. Generate the six-slide YouTube graphics")
+    r1, r2 = st.columns(2)
+    res_choice = r1.selectbox(
+        "Export resolution",
+        ["4K UHD (3840 × 2160) — YouTube Best", "Full HD (1920 × 1080) — Fast"],
+        index=0,
+        key="mp_export_resolution",
+    )
+    color_theme = r2.selectbox(
+        "YouTube colour combination",
+        list(YOUTUBE_COLOR_THEMES.keys()),
+        index=1,  # Default: Stadium Night Neon (Violet • Electric Cyan • Amber)
+        key="mp_color_theme",
+    )
+    out_w, out_h = (3840, 2160) if res_choice.startswith("4K") else (1920, 1080)
+    data["color_theme"] = color_theme
     kinds = ["intro", "team_a", "team_b", "h2h", "venue", "dream11"]
     names = ["01 Match intro", "02 Team A probable XI", "03 Team B probable XI", "04 Head-to-head", "05 Pitch & venue", "06 Dream11 prediction"]
-    if st.button("✨ Render all 6 graphics", type="primary", use_container_width=True):
-        with st.spinner("Rendering 1920 × 1080 PNG graphics..."):
+    if st.button(f"✨ Render all 6 graphics ({out_w} × {out_h})", type="primary", use_container_width=True):
+        with st.spinner(f"Rendering {out_w} × {out_h} YouTube PNG graphics..."):
             cache = st.session_state.get("mp_portrait_cache", {})
-            rendered = [(name, render_card(kind, data, portrait_cache=cache)) for kind, name in zip(kinds, names)]
+            rendered = [(name, render_card(kind, data, width=out_w, height=out_h, portrait_cache=cache)) for kind, name in zip(kinds, names)]
             st.session_state["mp_rendered"] = rendered
     for name, image in st.session_state.get("mp_rendered", []):
         with st.expander(name, expanded=True):
