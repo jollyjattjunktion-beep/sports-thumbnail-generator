@@ -197,7 +197,7 @@ def _crex_visible_bundle(crex: dict) -> dict:
         if m:
             date_venue = m.group(0)
 
-    ground = after("ground", r"(?:Venue|Ground)\s*\n([^\n]+)")
+    ground = date_venue.split("•")[-1].strip() if "•" in date_venue else after("ground", r"(?:Venue|Ground)\s*\n([^\n]+)")
     h2h = after("h2h", r"vs Head to Head\s*\n\(Last\s+\d+\s+matches\)\s*\n([0-9]+\s*-\s*[0-9]+)")
     h2h_label = after("h2h label", r"vs Head to Head\s*\n\((Last\s+\d+\s+matches)\)")
     form_a = ""
@@ -227,6 +227,12 @@ def _crex_visible_bundle(crex: dict) -> dict:
         "form_a": form_a, "form_b": form_b, "avg_score": avg_1st,
         "toss_note": toss_note, "pace_wkts": "", "spin_wkts": "",
         "pitch_note": (f"Average 2nd innings: {avg_2nd}" if avg_2nd else ""),
+        "venue_stats": {
+            "venue": ground, "matches": venue_matches,
+            "average_1st_innings": avg_1st, "average_2nd_innings": avg_2nd,
+            "win_bat_first": win_bat, "win_bowl_first": win_bowl,
+            "source": "CREX match HTML"
+        },
         "crex_extracted_fields": {
             "venue_matches": venue_matches, "average_1st_innings": avg_1st,
             "average_2nd_innings": avg_2nd, "win_bat_first": win_bat,
