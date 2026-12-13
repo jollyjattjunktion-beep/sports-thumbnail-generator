@@ -175,14 +175,24 @@ def _crex_visible_bundle(crex: dict) -> dict:
     title = _clean(crex.get("title", ""))
     header = title + " " + " ".join(lines[:35])
 
-    matchup = re.search(r"([A-Za-z][A-Za-z .&'-]{1,30})\s+vs\s+([A-Za-z][A-Za-z .&'-]{1,30})", header, re.I)
-    team_a = matchup.group(1).strip() if matchup else ""
-    team_b = matchup.group(2).strip() if matchup else ""
-    # The CREX match heading is usually the most reliable team-name source.
+    # Prefer the stable CREX URL slug (e.g. ind-vs-sl) over a greedy title regex.
+    slug = urlparse(crex.get("url", "")).path.lower().split("/")
+    match_slug = next((part for part in slug if "-vs-" in part), "")
+    code_pair = re.search(r"(?:^|/)([a-z]{2,4})-vs-([a-z]{2,4})(?:-|$)", match_slug)
+    aliases = {
+        "ind": "India", "in": "India", "sl": "Sri Lanka", "sri": "Sri Lanka",
+        "aus": "Australia", "eng": "England", "pak": "Pakistan", "ban": "Bangladesh",
+        "sa": "South Africa", "nz": "New Zealand", "wi": "West Indies",
+        "afg": "Afghanistan", "zim": "Zimbabwe", "ire": "Ireland", "ned": "Netherlands"
+    }
+    team_a = aliases.get(code_pair.group(1), "") if code_pair else ""
+    team_b = aliases.get(code_pair.group(2), "") if code_pair else ""
+    # Fallback to short uppercase match codes printed in CREX HTML.
     if not team_a or not team_b:
-        m = re.search(r"#\s*([A-Z]{2,4})\s+vs\s+([A-Z]{2,4}),\s*([^\n]+)", text)
+        m = re.search(r"#\\s*([A-Z]{2,4})\\s+vs\\s+([A-Z]{2,4}),", text)
         if m:
-            team_a, team_b = m.group(1), m.group(2)
+            team_a = team_a or aliases.get(m.group(1).lower(), m.group(1))
+            team_b = team_b or aliases.get(m.group(2).lower(), m.group(2))
 
     def after(label, pattern):
         m = re.search(pattern, text, re.I | re.S)
