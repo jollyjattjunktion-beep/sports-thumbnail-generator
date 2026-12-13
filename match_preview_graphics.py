@@ -121,11 +121,11 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
 
     def team_label(value):
         value = re.sub(r"[^a-z]+", " ", (value or "").lower()).strip()
-        if re.search(r"\\b(india|ind squad|indian squad)\\b", value):
-            return "India"
-        if re.search(r"\\b(sri lanka|sri lankan|sl squad)\\b", value):
-            return "Sri Lanka"
-        return ""
+        is_india = bool(re.search(r"\b(india|ind squad|indian squad)\b", value))
+        is_sl = bool(re.search(r"\b(sri lanka|sri lankan|sl squad)\b", value))
+        if is_india == is_sl:
+            return ""
+        return "India" if is_india else "Sri Lanka"
 
     # Build ordered team-section markers from headings and short labelled containers.
     markers = []
@@ -186,7 +186,7 @@ def parse_cricbuzz_squads(html: str, page_url: str = "") -> dict:
         if "/profiles/" not in href:
             continue
         label = _clean(anchor.get_text(" ", strip=True))
-        name = re.sub(r"\\s*\\([^)]*\\)\\s*$", "", label).strip()
+        name = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip()
         if not name or len(name) > 55 or name.lower() in {"squad", "support staff"}:
             continue
         team = closest_team(anchor)
