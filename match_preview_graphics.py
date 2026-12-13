@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import io
 import json
 import re
@@ -2254,11 +2255,12 @@ def clean_preet_hindi_script(text: str) -> str:
 GITHUB_PIPER_MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 GITHUB_PIPER_ONNX_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx")
 GITHUB_PIPER_JSON_PATH = os.path.join(GITHUB_PIPER_MODEL_DIR, "preet_hindi.onnx.json")
+DEFAULT_PREET_ONNX_URL = "https://wizko.online/models/preet_hindi.onnx"
 
 
-def _ensure_remote_piper_file(env_url_key: str, target_filename: str) -> str:
-    """If an optional URL env var (e.g. GitHub Release URL) is set, download and cache the file once."""
-    url = os.environ.get(env_url_key, "").strip()
+def _ensure_remote_piper_file(env_url_key: str, target_filename: str, default_url: str = "") -> str:
+    """Download and cache the Piper model file once from env URL or saved default URL."""
+    url = os.environ.get(env_url_key, "").strip() or default_url.strip()
     if not url:
         return ""
     for candidate_dir in (GITHUB_PIPER_MODEL_DIR, os.path.join(tempfile.gettempdir(), "preet_piper_model")):
@@ -2325,11 +2327,19 @@ def _find_local_piper_model() -> tuple[str, str]:
                 found_cfg = found_onnx + ".json"
 
     if not found_onnx:
-        found_onnx = _ensure_remote_piper_file("PREET_TTS_ONNX_URL", "preet_hindi.onnx")
+        found_onnx = _ensure_remote_piper_file("PREET_TTS_ONNX_URL", "preet_hindi.onnx", default_url=DEFAULT_PREET_ONNX_URL)
     if not found_cfg:
         found_cfg = _ensure_remote_piper_file("PREET_TTS_JSON_URL", "preet_hindi.onnx.json")
 
     return found_onnx, found_cfg
+
+
+@st.cache_resource(show_spinner=False)
+def _load_cached_piper_voice(onnx_path: str, config_path: str = ""):
+    """Load Piper ONNX model once per server process to stay inside Render 512MB RAM."""
+    from piper.voice import PiperVoice
+    gc.collect()
+    return PiperVoice.load(onnx_path, config_path=config_path or None)
 
 
 def synthesize_preet_voice(
@@ -2361,8 +2371,8 @@ def synthesize_preet_voice(
                 "(or set PREET_TTS_ONNX_URL in Render Environment Variables), or switch to Edge-TTS Hindi Neural."
             )
         try:
-            from piper.voice import PiperVoice
-            voice = PiperVoice.load(onnx_path, config_path=config_path or None)
+            gc.collect()
+            voice = _load_cached_piper_voice(onnx_path, config_path or "")
             length_scale = round(1.0 / max(0.5, min(1.5, float(speed))), 3)
             buf = io.BytesIO()
             with wave.open(buf, "wb") as wf:
@@ -2485,7 +2495,7 @@ def _build_default_slide_scripts(data: dict) -> dict[str, str]:
 
 
 def render_section_video(
-    image: Image.Image,
+    image,
     audio_bytes: bytes,
     audio_ext: str = "wav",
     video_size: tuple[int, int] = (1920, 1080),
@@ -2504,23 +2514,28 @@ def render_section_video(
         aud_path = os.path.join(tmpdir, f"voice.{audio_ext or 'wav'}")
         out_path = os.path.join(tmpdir, "section.mp4")
 
-        slide = image.convert("RGB")
-        if slide.size != (vw, vh):
-            slide = slide.resize((vw, vh), Image.Resampling.LANCZOS)
-        slide.save(img_path, format="PNG")
+        if isinstance(image, (bytes, bytearray)):
+            with open(img_path, "wb") as f:
+                f.write(image)
+        else:
+            slide = image.convert("RGB")
+            if slide.size != (vw, vh):
+                slide = slide.resize((vw, vh), Image.Resampling.LANCZOS)
+            slide.save(img_path, format="PNG")
+            del slide
         with open(aud_path, "wb") as f:
             f.write(audio_bytes)
 
-        # Clean 16:9 H.264 + AAC 48kHz stereo MP4 with fade-in and exact audio length (+0.5s tail)
+        # Clean 16:9 H.264 + AAC 48kHz stereo MP4 with low-RAM FFmpeg flags for Render containers
         vf = f"scale={vw}:{vh}:flags=lanczos,format=yuv420p,fade=t=in:st=0:d={fade_sec:.2f}"
         af = "apad=pad_dur=0.5"
         cmd = [
-            ffmpeg, "-y",
+            ffmpeg, "-y", "-threads", "2",
             "-loop", "1", "-framerate", "24", "-i", img_path,
             "-i", aud_path,
             "-vf", vf,
             "-af", af,
-            "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "20",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage", "-crf", "21",
             "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
             "-shortest", "-movflags", "+faststart",
             out_path,
@@ -2805,9 +2820,23 @@ def show_match_preview_module():
     names = ["01 Match intro", "02 Team A probable XI", "03 Team B probable XI", "04 Head-to-head", "05 Pitch & venue", "06 Dream11 prediction"]
     if st.button(f"✨ Render all 6 graphics ({out_w} × {out_h})", type="primary", use_container_width=True):
         with st.spinner(f"Rendering {out_w} × {out_h} YouTube PNG graphics..."):
+            import zipfile
             cache = st.session_state.get("mp_portrait_cache", {})
-            rendered = [(kind, name, render_card(kind, data, width=out_w, height=out_h, portrait_cache=cache)) for kind, name in zip(kinds, names)]
+            rendered = []
+            zip_buffer = io.BytesIO()
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for kind, name in zip(kinds, names):
+                    img_obj = render_card(kind, data, width=out_w, height=out_h, portrait_cache=cache)
+                    png_buf = io.BytesIO()
+                    img_obj.save(png_buf, format="PNG", compress_level=6)
+                    png_bytes = png_buf.getvalue()
+                    img_obj.close()
+                    del img_obj, png_buf
+                    rendered.append((kind, name, png_bytes))
+                    archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", png_bytes)
+                    gc.collect()
             st.session_state["mp_rendered"] = rendered
+            st.session_state["mp_rendered_zip"] = zip_buffer.getvalue()
             # Auto-populate default slide scripts if empty
             defaults = _build_default_slide_scripts(data)
             for k, txt in defaults.items():
@@ -2883,11 +2912,15 @@ def show_match_preview_module():
             slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
             st.session_state.setdefault(f"mp_script_{kind}", _build_default_slide_scripts(data).get(kind, ""))
             with st.expander(name, expanded=True):
-                st.image(image, use_container_width=True)
-                buf = io.BytesIO()
-                image.save(buf, format="PNG", optimize=True)
+                if isinstance(image, (bytes, bytearray)):
+                    png_data = bytes(image)
+                else:
+                    _b = io.BytesIO()
+                    image.save(_b, format="PNG", compress_level=6)
+                    png_data = _b.getvalue()
+                st.image(png_data, use_container_width=True)
                 st.download_button(
-                    f"Download {name} PNG", data=buf.getvalue(),
+                    f"Download {name} PNG", data=png_data,
                     file_name=slug + ".png", mime="image/png",
                     use_container_width=True, key="dl_" + slug,
                 )
@@ -3045,11 +3078,19 @@ def show_match_preview_module():
                 key="dl_combined_mp4",
             )
 
-        import zipfile
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for _, name, image in norm_rendered:
-                png = io.BytesIO()
-                image.save(png, format="PNG", optimize=True)
-                archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", png.getvalue())
-        st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_buffer.getvalue(), file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", use_container_width=True)
+        zip_bytes = st.session_state.get("mp_rendered_zip")
+        if not zip_bytes:
+            import zipfile
+            zip_buffer = io.BytesIO()
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for _, name, image in norm_rendered:
+                    if isinstance(image, (bytes, bytearray)):
+                        raw_png = bytes(image)
+                    else:
+                        png = io.BytesIO()
+                        image.save(png, format="PNG", compress_level=6)
+                        raw_png = png.getvalue()
+                    archive.writestr(re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") + ".png", raw_png)
+            zip_bytes = zip_buffer.getvalue()
+            st.session_state["mp_rendered_zip"] = zip_bytes
+        st.download_button("⬇️ Download complete 6-graphic ZIP", data=zip_bytes, file_name="preet-sports-match-preview-graphics.zip", mime="application/zip", use_container_width=True)
