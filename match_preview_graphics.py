@@ -1422,17 +1422,33 @@ def _make_circular_portrait(img: Image.Image, size: int = 96, border_color=(255,
     return out
 
 
+# Render typography for 1080p playback and mobile viewing.
+# Windows installations need Windows font files; the previous Linux-only paths
+# silently fell back to Pillow's tiny bitmap default font on Windows.
+TYPOGRAPHY_SCALE = 1.20
+
+
 def _font(size: int, bold: bool = False):
-    paths = [
+    win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    windows_font = (
+        ["arialbd.ttf", "segoeuib.ttf", "calibrib.ttf"]
+        if bold else ["arial.ttf", "segoeui.ttf", "calibri.ttf"]
+    )
+    paths = [os.path.join(win_fonts, name) for name in windows_font] + [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
     ]
-    for path in paths:
+    render_size = max(12, int(round(size * TYPOGRAPHY_SCALE)))
+    for font_path in paths:
         try:
-            return ImageFont.truetype(path, size)
+            return ImageFont.truetype(font_path, render_size)
         except OSError:
             pass
-    return ImageFont.load_default()
+    # Keep a readable scalable fallback where Pillow ships a TrueType font.
+    try:
+        return ImageFont.truetype("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", render_size)
+    except OSError:
+        return ImageFont.load_default()
 
 
 def _fit_text(draw, text, max_width, start_size, bold=False, min_size=18):
